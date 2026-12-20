@@ -4,6 +4,7 @@ mod paths;
 mod proto;
 mod run;
 mod server;
+mod tui;
 mod util;
 
 use clap::{Parser, Subcommand};

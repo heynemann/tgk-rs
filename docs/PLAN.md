@@ -19,6 +19,11 @@ tgk suggestions [list|accept <id>|dismiss <id>] [--json]
 - **Single process.** `tgk server` owns queues and renders the TUI in the same
   process. `--headless` (or stdout not a TTY) skips the TUI and logs to stderr.
   Not meant for CI.
+- **The TUI is a socket client.** It reads a `dashboard` snapshot and sends the
+  same requests as the CLI, so it behaves identically in the server process and
+  when attached. Interactive `tgk server` while a server already answers on the
+  socket opens an attached dashboard (footer badge `attached`); quitting it
+  never affects the server, and it reconnects if the server restarts.
 - **Transport.** Unix domain socket, perms `0600`, dir `0700`. NDJSON messages.
   Every connection starts with `hello{proto:1}`.
 - **Stack.** Server: tokio `current_thread`, ratatui, rusqlite (bundled), sysinfo.
@@ -28,7 +33,7 @@ tgk suggestions [list|accept <id>|dismiss <id>] [--json]
   - Linux DB: `$XDG_STATE_HOME/tgk/state.db` (default `~/.local/state`);
     socket `$XDG_RUNTIME_DIR/tgk/tgk.sock`, falling back to the DB dir.
   - macOS: `~/Library/Application Support/tgk/{state.db,tgk.sock}`.
-- **One server per OS user.** Starting a second server fails if the socket
+- **One server per OS user.** `tgk server --headless` fails if the socket
   answers; a dead socket file is replaced.
 
 ## Run lifecycle

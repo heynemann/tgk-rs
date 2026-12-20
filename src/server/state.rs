@@ -5,9 +5,12 @@ use std::{
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::db::{AuditRow, Db, EntryRow, GroupRow, HistStats, HistoryRow};
+use super::db::{Db, EntryRow, GroupRow, HistStats, HistoryRow};
 use crate::{
-    proto::{ConfigItem, EntryStatus, GroupStatus, KickReason, Resp, Suggestion},
+    proto::{
+        AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, KickReason, LoadSample, Resp,
+        Suggestion,
+    },
     util::{count_f64, fmt_duration, now_ms, parse_duration, percent, valid_group},
 };
 
@@ -25,6 +28,7 @@ const MIN_WINDOW_MS: u64 = 60_000;
 const SUGGEST_COOLDOWN_MS: u64 = 10 * 60_000;
 const SWAP_GROWTH_BYTES: u64 = 64 << 20;
 const AUDIT_KEEP: usize = 200;
+const DASHBOARD_AUDIT: usize = 100;
 const TOAST_MS: u64 = 4_000;
 const NO_CONNECTION: u64 = u64::MAX;
 
@@ -160,7 +164,7 @@ pub struct State {
     pub sys: VecDeque<SysSample>,
     pub ncpu: usize,
     pub total_mem: u64,
-    pub audit: VecDeque<AuditRow>,
+    pub audit: VecDeque<AuditEntry>,
     pub toast: Option<(String, u64)>,
     pub headless: bool,
     next_conn: u64,
@@ -735,7 +739,7 @@ impl State {
     }
 
     fn record_audit(&mut self, actor: &str, key: &str, old: &str, new: &str) {
-        let row = AuditRow {
+        let row = AuditEntry {
             ts_ms: now_ms(),
             actor: actor.to_string(),
             key: key.to_string(),
@@ -979,6 +983,34 @@ impl State {
                 (name.clone(), g.max, g.max + 1, reason)
             })
             .collect()
+    }
+
+    pub fn dashboard(&self) -> Dashboard {
+        Dashboard {
+            groups: self.status(None),
+            load: self
+                .sys
+                .iter()
+                .map(|s| LoadSample {
+                    ts_ms: s.ts,
+                    cpu: s.cpu,
+                    mem: s.mem,
+                })
+                .collect(),
+            swap: self.sys.back().map(|s| s.swap),
+            ncpu: self.ncpu,
+            total_mem: self.total_mem,
+            suggestions: self.suggestions.clone(),
+            audit: self.audit.iter().take(DASHBOARD_AUDIT).cloned().collect(),
+            toast: self.toast.as_ref().map(|(m, _)| m.clone()),
+            settings: SETTINGS
+                .iter()
+                .map(|(k, _)| ConfigItem {
+                    key: (*k).to_string(),
+                    value: fmt_duration(self.setting(k)),
+                })
+                .collect(),
+        }
     }
 
     pub fn status(&self, only: Option<&str>) -> Vec<GroupStatus> {

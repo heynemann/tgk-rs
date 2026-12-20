@@ -53,6 +53,7 @@ pub enum Req {
         to: usize,
     },
     Suggestions,
+    Dashboard,
     SuggestionAccept {
         id: u64,
     },
@@ -110,6 +111,36 @@ pub enum Resp {
     Suggestions {
         items: Vec<Suggestion>,
     },
+    Dashboard(Box<Dashboard>),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Dashboard {
+    pub groups: Vec<GroupStatus>,
+    pub load: Vec<LoadSample>,
+    pub swap: Option<u64>,
+    pub ncpu: usize,
+    pub total_mem: u64,
+    pub suggestions: Vec<Suggestion>,
+    pub audit: Vec<AuditEntry>,
+    pub toast: Option<String>,
+    pub settings: Vec<ConfigItem>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct LoadSample {
+    pub ts_ms: u64,
+    pub cpu: f64,
+    pub mem: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AuditEntry {
+    pub ts_ms: u64,
+    pub actor: String,
+    pub key: String,
+    pub old: String,
+    pub new: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

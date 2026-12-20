@@ -17,13 +17,12 @@ use ratatui::{
     },
 };
 
-use super::{Shared, db::AuditRow, state::SETTINGS};
 use crate::{
-    proto::{EntryStatus, GroupStatus, Suggestion},
+    conn::{Conn, no_server_message},
+    proto::{AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, Req, Resp, Suggestion},
     util::{fmt_bytes, fmt_duration, fmt_elapsed, now_ms},
 };
 
-const ACTOR: &str = "tui";
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
 const OK: Color = Color::Green;
@@ -45,6 +44,7 @@ fn u16_len(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
 
+#[derive(Default)]
 struct View {
     groups: Vec<GroupStatus>,
     cpu: Option<f64>,
@@ -55,43 +55,91 @@ struct View {
     cpu_history: Vec<(f64, f64)>,
     mem_history: Vec<(f64, f64)>,
     suggestions: Vec<Suggestion>,
-    audit: Vec<AuditRow>,
+    audit: Vec<AuditEntry>,
     toast: Option<String>,
-    settings: Vec<(String, String)>,
+    settings: Vec<ConfigItem>,
 }
 
 fn seconds_ago(now: u64, ts: u64) -> f64 {
     -f64::from(u32::try_from(now.saturating_sub(ts) / 1000).unwrap_or(u32::MAX))
 }
 
-fn snapshot(shared: &Shared) -> View {
-    let s = shared.lock().unwrap();
-    let last = s.sys.back();
-    let now = now_ms();
-    View {
-        cpu_history: s
-            .sys
-            .iter()
-            .map(|p| (seconds_ago(now, p.ts), p.cpu))
-            .collect(),
-        mem_history: s
-            .sys
-            .iter()
-            .map(|p| (seconds_ago(now, p.ts), p.mem))
-            .collect(),
-        groups: s.status(None),
-        cpu: last.map(|l| l.cpu),
-        mem: last.map(|l| l.mem),
-        swap: last.map(|l| l.swap),
-        ncpu: s.ncpu,
-        total_mem: s.total_mem,
-        suggestions: s.suggestions.clone(),
-        audit: s.audit.iter().take(100).cloned().collect(),
-        toast: s.toast.as_ref().map(|(m, _)| m.clone()),
-        settings: SETTINGS
-            .iter()
-            .map(|(k, _)| ((*k).to_string(), fmt_duration(s.setting(k))))
-            .collect(),
+impl From<Dashboard> for View {
+    fn from(d: Dashboard) -> Self {
+        let now = now_ms();
+        let last = d.load.last();
+        View {
+            cpu: last.map(|l| l.cpu),
+            mem: last.map(|l| l.mem),
+            cpu_history: d
+                .load
+                .iter()
+                .map(|l| (seconds_ago(now, l.ts_ms), l.cpu))
+                .collect(),
+            mem_history: d
+                .load
+                .iter()
+                .map(|l| (seconds_ago(now, l.ts_ms), l.mem))
+                .collect(),
+            groups: d.groups,
+            swap: d.swap,
+            ncpu: d.ncpu,
+            total_mem: d.total_mem,
+            suggestions: d.suggestions,
+            audit: d.audit,
+            toast: d.toast,
+            settings: d.settings,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Owner,
+    Attached,
+}
+
+#[derive(Default)]
+struct Remote {
+    conn: Option<Conn>,
+}
+
+impl Remote {
+    fn request(&mut self, req: &Req) -> Result<Resp, String> {
+        let conn = match &mut self.conn {
+            Some(conn) => conn,
+            None => self
+                .conn
+                .insert(Conn::open().map_err(|e| no_server_message(&e))?),
+        };
+        let reply = conn.send(req).and_then(|()| conn.recv());
+        match reply {
+            Ok(Some(Resp::Error { message })) => Err(message),
+            Ok(Some(resp)) => Ok(resp),
+            Ok(None) => {
+                self.conn = None;
+                Err("tgk server closed the connection".into())
+            }
+            Err(e) => {
+                self.conn = None;
+                Err(format!("lost connection to tgk server: {e}"))
+            }
+        }
+    }
+
+    fn act(&mut self, req: &Req) -> Result<String, String> {
+        match self.request(req)? {
+            Resp::ConfigChanged { key, old, new } => Ok(format!("{key}: {old} → {new}")),
+            Resp::Done { message } => Ok(message),
+            other => Err(format!("unexpected reply from server: {other:?}")),
+        }
+    }
+
+    fn dashboard(&mut self) -> Result<View, String> {
+        match self.request(&Req::Dashboard)? {
+            Resp::Dashboard(d) => Ok(View::from(*d)),
+            other => Err(format!("unexpected reply from server: {other:?}")),
+        }
     }
 }
 
@@ -130,6 +178,8 @@ enum Next {
 }
 
 struct App {
+    mode: Mode,
+    offline: Option<String>,
     focus: Focus,
     group: usize,
     entry: usize,
@@ -138,9 +188,13 @@ struct App {
     flash: Option<(String, Instant)>,
 }
 
-pub fn run(shared: &Shared) -> io::Result<()> {
+pub fn run(mode: Mode) -> io::Result<()> {
     let mut term = ratatui::init();
+    let mut remote = Remote::default();
+    let mut view = View::default();
     let mut app = App {
+        mode,
+        offline: None,
         focus: Focus::Groups,
         group: 0,
         entry: 0,
@@ -149,7 +203,13 @@ pub fn run(shared: &Shared) -> io::Result<()> {
         flash: None,
     };
     let result = (|| loop {
-        let view = snapshot(shared);
+        match remote.dashboard() {
+            Ok(fresh) => {
+                view = fresh;
+                app.offline = None;
+            }
+            Err(e) => app.offline = Some(e),
+        }
         app.clamp(&view);
         term.draw(|f| draw(f, &app, &view))?;
         if !event::poll(REFRESH)? {
@@ -157,7 +217,7 @@ pub fn run(shared: &Shared) -> io::Result<()> {
         }
         if let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
-            && app.on_key(key, shared, &view) == Next::Quit
+            && app.on_key(key, &mut remote, &view) == Next::Quit
         {
             return Ok(());
         }
@@ -196,12 +256,12 @@ impl App {
         self.selected_group(view)?.entries.get(self.entry)
     }
 
-    fn on_key(&mut self, key: KeyEvent, shared: &Shared, view: &View) -> Next {
+    fn on_key(&mut self, key: KeyEvent, remote: &mut Remote, view: &View) -> Next {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Next::Quit;
         }
         match std::mem::replace(&mut self.overlay, Overlay::None) {
-            Overlay::None => return self.on_dashboard_key(key, shared, view),
+            Overlay::None => return self.on_dashboard_key(key, remote, view),
             Overlay::Help => {}
             Overlay::History(scroll) => self.on_history_key(key, scroll, view),
             Overlay::Settings(selected) => self.on_settings_key(key, selected, view),
@@ -210,9 +270,9 @@ impl App {
                 key: config_key,
                 buf,
                 error,
-            } => self.on_input_key(key, shared, title, config_key, buf, error),
+            } => self.on_input_key(key, remote, title, config_key, buf, error),
             Overlay::Confirm { msg, action } => {
-                return self.on_confirm_key(key, shared, msg, action);
+                return self.on_confirm_key(key, remote, msg, action);
             }
         }
         Next::Stay
@@ -232,15 +292,15 @@ impl App {
         self.overlay = match key.code {
             KeyCode::Up | KeyCode::Char('k') => Overlay::Settings(selected.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => Overlay::Settings((selected + 1).min(last)),
-            KeyCode::Enter => {
-                let (config_key, value) = &view.settings[selected];
-                Overlay::Input {
-                    title: format!("{config_key} (e.g. 30s, 5m, 7d)"),
-                    key: config_key.clone(),
-                    buf: value.clone(),
+            KeyCode::Enter => match view.settings.get(selected) {
+                Some(item) => Overlay::Input {
+                    title: format!("{} (e.g. 30s, 5m, 7d)", item.key),
+                    key: item.key.clone(),
+                    buf: item.value.clone(),
                     error: None,
-                }
-            }
+                },
+                None => Overlay::None,
+            },
             KeyCode::Esc | KeyCode::Char('q' | 's') => Overlay::None,
             _ => Overlay::Settings(selected),
         };
@@ -249,7 +309,7 @@ impl App {
     fn on_input_key(
         &mut self,
         key: KeyEvent,
-        shared: &Shared,
+        remote: &mut Remote,
         title: String,
         config_key: String,
         mut buf: String,
@@ -257,7 +317,10 @@ impl App {
     ) {
         match key.code {
             KeyCode::Esc => return,
-            KeyCode::Enter => match shared.lock().unwrap().config_set(ACTOR, &config_key, &buf) {
+            KeyCode::Enter => match remote.act(&Req::ConfigSet {
+                key: config_key.clone(),
+                value: buf.clone(),
+            }) {
                 Ok(_) => return,
                 Err(e) => error = Some(e),
             },
@@ -281,7 +344,7 @@ impl App {
     fn on_confirm_key(
         &mut self,
         key: KeyEvent,
-        shared: &Shared,
+        remote: &mut Remote,
         msg: String,
         action: Action,
     ) -> Next {
@@ -289,7 +352,7 @@ impl App {
             KeyCode::Char('y' | 'Y') | KeyCode::Enter => match action {
                 Action::Quit => return Next::Quit,
                 Action::Kick(id) => {
-                    let result = shared.lock().unwrap().kick(ACTOR, &id);
+                    let result = remote.act(&Req::Kick { id });
                     self.flash(result);
                 }
             },
@@ -299,7 +362,7 @@ impl App {
         Next::Stay
     }
 
-    fn on_dashboard_key(&mut self, key: KeyEvent, shared: &Shared, view: &View) -> Next {
+    fn on_dashboard_key(&mut self, key: KeyEvent, remote: &mut Remote, view: &View) -> Next {
         match key.code {
             KeyCode::Char('q') => return self.ask_quit(view),
             KeyCode::Char('?') => self.overlay = Overlay::Help,
@@ -308,17 +371,17 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => self.toggle_focus(),
             KeyCode::Up | KeyCode::Char('k') => self.select_previous(),
             KeyCode::Down | KeyCode::Char('j') => self.select_next(),
-            KeyCode::Char('+' | '=') => self.adjust_max(shared, view, 1),
-            KeyCode::Char('-') => self.adjust_max(shared, view, -1),
+            KeyCode::Char('+' | '=') => self.adjust_max(remote, view, 1),
+            KeyCode::Char('-') => self.adjust_max(remote, view, -1),
             KeyCode::Char('r') => self.edit_runtime(view),
             KeyCode::Char('x') => self.confirm_kick(view),
-            KeyCode::Char('[') => self.move_selected(shared, view, -1),
-            KeyCode::Char(']') => self.move_selected(shared, view, 1),
+            KeyCode::Char('[') => self.move_selected(remote, view, -1),
+            KeyCode::Char(']') => self.move_selected(remote, view, 1),
             KeyCode::Char('n') if !view.suggestions.is_empty() => {
                 self.suggestion = (self.suggestion + 1) % view.suggestions.len();
             }
-            KeyCode::Char('a') => self.accept_suggestion(shared, view),
-            KeyCode::Char('d') => self.dismiss_suggestion(shared, view),
+            KeyCode::Char('a') => self.accept_suggestion(remote, view),
+            KeyCode::Char('d') => self.dismiss_suggestion(remote, view),
             _ => {}
         }
         Next::Stay
@@ -326,7 +389,7 @@ impl App {
 
     fn ask_quit(&mut self, view: &View) -> Next {
         let busy: usize = view.groups.iter().map(|g| g.running + g.waiting).sum();
-        if busy == 0 {
+        if busy == 0 || self.mode == Mode::Attached {
             return Next::Quit;
         }
         self.overlay = Overlay::Confirm {
@@ -366,17 +429,16 @@ impl App {
         }
     }
 
-    fn adjust_max(&mut self, shared: &Shared, view: &View, delta: i64) {
+    fn adjust_max(&mut self, remote: &mut Remote, view: &View, delta: i64) {
         let Some(g) = self.selected_group(view) else {
             return;
         };
         let new = (i64::from(g.max) + delta).max(0);
         let key = format!("group.{}.max", g.name);
-        if let Err(e) = shared
-            .lock()
-            .unwrap()
-            .config_set(ACTOR, &key, &new.to_string())
-        {
+        if let Err(e) = remote.act(&Req::ConfigSet {
+            key,
+            value: new.to_string(),
+        }) {
             self.flash(Err(e));
         }
     }
@@ -408,7 +470,7 @@ impl App {
         };
     }
 
-    fn move_selected(&mut self, shared: &Shared, view: &View, delta: isize) {
+    fn move_selected(&mut self, remote: &mut Remote, view: &View, delta: isize) {
         let Some(e) = self.selected_entry(view) else {
             return;
         };
@@ -417,30 +479,29 @@ impl App {
             return;
         };
         let to = position.saturating_add_signed(delta).max(1);
-        let result = shared.lock().unwrap().move_entry(ACTOR, &e.id, to);
+        let result = remote.act(&Req::Move {
+            id: e.id.clone(),
+            to,
+        });
         match result {
             Ok(_) => self.entry = self.entry.saturating_add_signed(delta),
             Err(err) => self.flash(Err(err)),
         }
     }
 
-    fn accept_suggestion(&mut self, shared: &Shared, view: &View) {
+    fn accept_suggestion(&mut self, remote: &mut Remote, view: &View) {
         let Some(s) = view.suggestions.get(self.suggestion) else {
             return;
         };
-        let result = shared
-            .lock()
-            .unwrap()
-            .accept_suggestion(ACTOR, s.id)
-            .map(|(key, old, new)| format!("{key}: {old} → {new}"));
+        let result = remote.act(&Req::SuggestionAccept { id: s.id });
         self.flash(result);
     }
 
-    fn dismiss_suggestion(&mut self, shared: &Shared, view: &View) {
+    fn dismiss_suggestion(&mut self, remote: &mut Remote, view: &View) {
         let Some(s) = view.suggestions.get(self.suggestion) else {
             return;
         };
-        let result = shared.lock().unwrap().dismiss_suggestion(s.id);
+        let result = remote.act(&Req::SuggestionDismiss { id: s.id });
         self.flash(result);
     }
 }
@@ -499,16 +560,19 @@ fn draw(f: &mut Frame, app: &App, view: &View) {
     draw_entries(f, app, view, entries_area);
     draw_system(f, view, system_area);
     draw_suggestions(f, app, view, suggestions_area);
-    draw_footer(f, footer);
+    draw_footer(f, app, footer);
     draw_toast(f, app, view, main);
     draw_overlay(f, app, view);
 }
 
 fn draw_toast(f: &mut Frame, app: &App, view: &View, main: Rect) {
-    let Some(msg) = app
-        .flash
+    let offline = app
+        .offline
         .as_ref()
-        .map(|(m, _)| m.as_str())
+        .map(|e| format!("error: {e} · retrying"));
+    let Some(msg) = offline
+        .as_deref()
+        .or(app.flash.as_ref().map(|(m, _)| m.as_str()))
         .or(view.toast.as_deref())
     else {
         return;
@@ -819,7 +883,23 @@ fn draw_suggestions(f: &mut Frame, app: &App, view: &View, area: Rect) {
     f.render_widget(keys, hint);
 }
 
-fn draw_footer(f: &mut Frame, area: Rect) {
+fn connection_badge(app: &App) -> Line<'static> {
+    let (text, color) = match (&app.offline, app.mode) {
+        (Some(_), _) => (" ○ reconnecting ", BAD),
+        (None, Mode::Owner) => (" ● serving ", OK),
+        (None, Mode::Attached) => (" ● attached ", ACCENT),
+    };
+    Line::from(text).fg(color).bold()
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    let badge = connection_badge(app);
+    let [keys_area, badge_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(u16_len(badge.width())),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(badge), badge_area);
     let keys = [
         ("↑↓", "select"),
         ("tab", "pane"),
@@ -841,7 +921,7 @@ fn draw_footer(f: &mut Frame, area: Rect) {
             ]
         })
         .collect();
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    f.render_widget(Paragraph::new(Line::from(spans)), keys_area);
 }
 
 fn modal(f: &mut Frame, title: &str, width: u16, height: u16) -> Rect {
@@ -950,7 +1030,7 @@ fn draw_settings(f: &mut Frame, view: &View, selected: usize) {
     let items = view
         .settings
         .iter()
-        .map(|(key, value)| ListItem::new(format!("{key:<26}{value}")));
+        .map(|item| ListItem::new(format!("{:<26}{}", item.key, item.value)));
     let list = List::new(items)
         .highlight_symbol("▶ ")
         .highlight_style(SELECTED);

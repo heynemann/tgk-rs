@@ -2,6 +2,8 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::proto::AuditEntry;
+
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -95,15 +97,6 @@ pub struct HistStats {
     pub timeouts: u64,
     pub avg_cpu: Option<f64>,
     pub avg_rss: Option<u64>,
-}
-
-#[derive(Clone)]
-pub struct AuditRow {
-    pub ts_ms: u64,
-    pub actor: String,
-    pub key: String,
-    pub old: String,
-    pub new: String,
 }
 
 fn percentile(sorted: &[u64], p: usize) -> Option<u64> {
@@ -293,7 +286,7 @@ impl Db {
         })
     }
 
-    pub fn insert_audit(&self, a: &AuditRow) -> rusqlite::Result<()> {
+    pub fn insert_audit(&self, a: &AuditEntry) -> rusqlite::Result<()> {
         self.0
             .execute(
                 "INSERT INTO audit (ts_ms, actor, key, old, new) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -302,12 +295,12 @@ impl Db {
             .map(drop)
     }
 
-    pub fn recent_audit(&self, limit: usize) -> rusqlite::Result<Vec<AuditRow>> {
+    pub fn recent_audit(&self, limit: usize) -> rusqlite::Result<Vec<AuditEntry>> {
         let mut st = self.0.prepare(
             "SELECT ts_ms, actor, key, old, new FROM audit ORDER BY ts_ms DESC LIMIT ?1",
         )?;
         st.query_map([limit], |r| {
-            Ok(AuditRow {
+            Ok(AuditEntry {
                 ts_ms: r.get(0)?,
                 actor: r.get(1)?,
                 key: r.get(2)?,

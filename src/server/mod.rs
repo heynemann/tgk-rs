@@ -1,7 +1,6 @@
 mod db;
 mod sampler;
 mod state;
-mod tui;
 
 use std::{
     io::IsTerminal,
@@ -20,6 +19,7 @@ use tokio::{
 use crate::{
     paths,
     proto::{ConfigItem, PROTO, Req, Resp},
+    tui::{self, Mode},
     util::now_ms,
 };
 
@@ -27,7 +27,12 @@ pub type Shared = Arc<Mutex<State>>;
 
 pub fn main(headless: bool) -> i32 {
     let headless = headless || !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal();
-    match run(headless) {
+    let result = if !headless && server_running() {
+        tui::run(Mode::Attached).map_err(anyhow::Error::from)
+    } else {
+        run(headless)
+    };
+    match result {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("tgk server: {e}");
@@ -36,14 +41,21 @@ pub fn main(headless: bool) -> i32 {
     }
 }
 
+fn server_running() -> bool {
+    std::os::unix::net::UnixStream::connect(paths::socket_path()).is_ok()
+}
+
 fn run(headless: bool) -> anyhow::Result<()> {
     let sock = paths::socket_path();
     let db_path = paths::db_path();
     for dir in [sock.parent(), db_path.parent()].into_iter().flatten() {
         paths::ensure_private_dir(dir)?;
     }
-    if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-        anyhow::bail!("another server is already listening on {}", sock.display());
+    if server_running() {
+        anyhow::bail!(
+            "a server is already listening on {}; run `tgk server` in a terminal to open its dashboard",
+            sock.display()
+        );
     }
     let _ = std::fs::remove_file(&sock);
 
@@ -64,10 +76,9 @@ fn run(headless: bool) -> anyhow::Result<()> {
                 db_path.display()
             );
         } else {
-            let st = st.clone();
             let sock = sock.clone();
             std::thread::spawn(move || {
-                let res = tui::run(&st);
+                let res = tui::run(Mode::Owner);
                 let _ = std::fs::remove_file(&sock);
                 if let Err(e) = res {
                     eprintln!("tgk server: {e}");
@@ -299,6 +310,7 @@ fn dispatch(
         },
         Req::Kick { id } => Some(done(s.kick(&p.actor(), &id))),
         Req::Move { id, to } => Some(done(s.move_entry(&p.actor(), &id, to))),
+        Req::Dashboard => Some(Resp::Dashboard(Box::new(s.dashboard()))),
         Req::Suggestions => Some(Resp::Suggestions {
             items: s.suggestions.clone(),
         }),

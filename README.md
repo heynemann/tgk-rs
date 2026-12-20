@@ -55,6 +55,8 @@ cargo install --git https://github.com/heynemann/tgk-rs --locked
 tgk server
 ```
 
+Already have one running (say, `tgk server --headless` in the background)? Running `tgk server` in another terminal opens a dashboard **attached** to it instead of starting a second server. Quitting an attached dashboard leaves the server and its queues untouched, and an attached dashboard reconnects on its own if the server restarts.
+
 **2. Prefix your commands** with a group. Everything after the flags is your command, unchanged:
 
 ```sh
