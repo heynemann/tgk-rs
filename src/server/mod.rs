@@ -4,9 +4,10 @@ mod state;
 
 use std::{
     io::IsTerminal,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use state::{NewEntry, State, Tx};
@@ -25,12 +26,23 @@ use crate::{
 
 pub type Shared = Arc<Mutex<State>>;
 
-pub fn main(headless: bool) -> i32 {
-    let headless = headless || !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal();
-    let result = if !headless && server_running() {
-        tui::run(Mode::Attached).map_err(anyhow::Error::from)
-    } else {
-        run(headless)
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_POLL: Duration = Duration::from_millis(50);
+
+pub fn main(headless: bool, daemon: bool) -> i32 {
+    let headless =
+        daemon || headless || !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal();
+    let result = match (server_running(), headless) {
+        (true, true) => {
+            println!(
+                "tgk: server already running on {}",
+                paths::socket_path().display()
+            );
+            Ok(())
+        }
+        (true, false) => tui::run(Mode::Attached).map_err(anyhow::Error::from),
+        (false, _) if daemon => start_daemon(),
+        (false, _) => run(headless),
     };
     match result {
         Ok(()) => 0,
@@ -43,6 +55,45 @@ pub fn main(headless: bool) -> i32 {
 
 fn server_running() -> bool {
     std::os::unix::net::UnixStream::connect(paths::socket_path()).is_ok()
+}
+
+fn start_daemon() -> anyhow::Result<()> {
+    let dir = paths::state_dir();
+    paths::ensure_private_dir(&dir)?;
+    let log_path = dir.join("server.log");
+    let log = std::fs::File::create(&log_path)?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["server", "--headless"])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe and takes no pointers.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    while !server_running() {
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!(
+                "server exited during startup ({status}); see {}",
+                log_path.display()
+            );
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("server did not start within 5s; see {}", log_path.display());
+        }
+        std::thread::sleep(DAEMON_POLL);
+    }
+    println!(
+        "tgk: server started in the background (pid {}, log {})",
+        child.id(),
+        log_path.display()
+    );
+    Ok(())
 }
 
 fn run(headless: bool) -> anyhow::Result<()> {

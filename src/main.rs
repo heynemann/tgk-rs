@@ -30,10 +30,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the queue server (TUI unless --headless or no TTY)
+    /// Run the queue server with its dashboard, or open a dashboard on the one already running
     Server {
+        /// No dashboard; log to stderr. Exits 0 if a server is already running
         #[arg(long)]
         headless: bool,
+        /// Start a headless server in the background and return once it is up.
+        /// Exits 0 if a server is already running
+        #[arg(long)]
+        daemon: bool,
     },
     /// Show groups, limits and queued/running entries
     Status {
@@ -103,7 +108,7 @@ fn main() {
         run::main(&args)
     } else {
         match Cli::parse().cmd {
-            Cmd::Server { headless } => server::main(headless),
+            Cmd::Server { headless, daemon } => server::main(headless, daemon),
             Cmd::Status { group, json } => admin::request(&Req::Status { group }, json),
             Cmd::Config { cmd, json } => admin::request(
                 &match cmd {

@@ -49,14 +49,13 @@ tgk limits how many runs of each **group** (e2e-chrome, docker-integration, benc
 
 ## No server running
 
-Any tgk command (`tgk status` in step 3 included) exiting `125` with "no tgk server running" means the server isn't up. Start one headless, wait for it, then continue where you were:
+Any tgk command (`tgk status` in step 3 included) exiting `125` with "no tgk server running" means the server isn't up. Start one in the background, then continue where you were:
 
 ```sh
-nohup tgk server --headless >/dev/null 2>&1 &
-for _ in $(seq 20); do tgk status >/dev/null 2>&1 && break; sleep 0.5; done
+tgk server --daemon
 ```
 
-Leave the server running when you finish; other agents and the user rely on it. Tell the user you started it and that `tgk server` in a terminal opens a dashboard attached to it. If `tgk status` still fails after the loop, report the error instead of running the command without tgk.
+It returns once the server accepts connections, and exits 0 without doing anything if a server is already running, so it is always safe to call. Leave the server running when you finish; other agents and the user rely on it. Tell the user you started it and that `tgk server` in a terminal opens a dashboard attached to it. If `--daemon` fails, report its message (it names the log file) instead of running the command without tgk.
 
 ## Shared state: only when the user asks
 

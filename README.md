@@ -55,7 +55,9 @@ cargo install --git https://github.com/heynemann/tgk-rs --locked
 tgk server
 ```
 
-Already have one running (say, `tgk server --headless` in the background)? Running `tgk server` in another terminal opens a dashboard **attached** to it instead of starting a second server. Quitting an attached dashboard leaves the server and its queues untouched, and an attached dashboard reconnects on its own if the server restarts.
+Prefer it in the background? `tgk server --daemon` starts a headless server, waits until it accepts connections, and returns (log: `server.log` next to the database). Both `--daemon` and `--headless` exit 0 without doing anything if a server is already running, so scripts and agents can call them freely.
+
+With a server already running, `tgk server` in a terminal opens a dashboard **attached** to it instead of starting a second server. Quitting an attached dashboard leaves the server and its queues untouched, and an attached dashboard reconnects on its own if the server restarts.
 
 **2. Prefix your commands** with a group. Everything after the flags is your command, unchanged:
 

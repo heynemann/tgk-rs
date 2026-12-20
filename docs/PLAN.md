@@ -33,8 +33,9 @@ tgk suggestions [list|accept <id>|dismiss <id>] [--json]
   - Linux DB: `$XDG_STATE_HOME/tgk/state.db` (default `~/.local/state`);
     socket `$XDG_RUNTIME_DIR/tgk/tgk.sock`, falling back to the DB dir.
   - macOS: `~/Library/Application Support/tgk/{state.db,tgk.sock}`.
-- **One server per OS user.** `tgk server --headless` fails if the socket
-  answers; a dead socket file is replaced.
+- **One server per OS user.** `tgk server --headless` and `tgk server --daemon`
+  (background, implies `--headless`, logs to `server.log` in the state dir) exit
+  0 without doing anything if the socket answers; a dead socket file is replaced.
 
 ## Run lifecycle
 

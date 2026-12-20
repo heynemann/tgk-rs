@@ -267,3 +267,39 @@ fn clients_survive_server_restart_and_keep_order() {
     assert!(has(&events(&wait), "started"));
     wait_until(|| s.group("g")["running"] == 0 && s.group("g")["waiting"] == 0);
 }
+
+#[test]
+fn daemon_starts_in_background_and_repeat_starts_are_no_ops() {
+    let home = tempfile::tempdir().unwrap();
+    let started = tgk(home.path(), &["server", "--daemon"]).output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let stdout = String::from_utf8_lossy(&started.stdout).to_string();
+    let pid = stdout
+        .split("pid ")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .expect("daemon prints its pid")
+        .to_string();
+    assert!(
+        tgk(home.path(), &["status"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    for flag in ["--daemon", "--headless"] {
+        let again = tgk(home.path(), &["server", flag]).output().unwrap();
+        assert!(again.status.success(), "{flag}: {again:?}");
+        assert!(String::from_utf8_lossy(&again.stdout).contains("already running"));
+    }
+
+    Command::new("kill").arg(&pid).status().unwrap();
+    wait_until(|| {
+        !tgk(home.path(), &["status"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    });
+}
