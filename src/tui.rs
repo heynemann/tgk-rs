@@ -30,7 +30,8 @@ const WARN: Color = Color::Yellow;
 const BAD: Color = Color::Red;
 const REFRESH: Duration = Duration::from_millis(500);
 const FRAME: Duration = Duration::from_millis(125);
-const MARQUEE_PAUSE_FRAMES: usize = 8;
+const MARQUEE_STEP: Duration = Duration::from_millis(250);
+const MARQUEE_PAUSE_FRAMES: usize = 4;
 const FLASH_FOR: Duration = Duration::from_secs(4);
 const TOAST_MAX_WIDTH: u16 = 64;
 const WIDE_LAYOUT: u16 = 140;
@@ -729,8 +730,8 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
         .saturating_sub(chrome + fixed.iter().sum::<u16>());
     let command_width = free * 2 / 3;
     let cwd_width = free - command_width;
-    let frame =
-        usize::try_from(app.started.elapsed().as_millis() / FRAME.as_millis()).unwrap_or_default();
+    let frame = usize::try_from(app.started.elapsed().as_millis() / MARQUEE_STEP.as_millis())
+        .unwrap_or_default();
     let fit = |text: &str, width: u16| {
         let text = tilde(text, &app.home);
         let width = usize::from(width);
