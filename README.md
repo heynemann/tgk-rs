@@ -14,12 +14,12 @@
 </p>
 
 <p align="center">
-  <a href="#install">📦&nbsp;Install</a> &emsp;
-  <a href="#quick-start">🚦&nbsp;Quick&nbsp;start</a> &emsp;
-  <a href="#examples">🧪&nbsp;Examples</a> &emsp;
-  <a href="#the-dashboard">📊&nbsp;Dashboard</a> &emsp;
-  <a href="#for-agents-and-scripts">🤖&nbsp;Agents</a> &emsp;
-  <a href="#configuration">🔧&nbsp;Configuration</a>
+  <a href="#install"><kbd>📦 Install</kbd></a>
+  <a href="#quick-start"><kbd>🚦 Quick start</kbd></a>
+  <a href="#examples"><kbd>🧪 Examples</kbd></a>
+  <a href="#the-dashboard"><kbd>📊 Dashboard</kbd></a>
+  <a href="#for-agents-and-scripts"><kbd>🤖 Agents</kbd></a>
+  <a href="#configuration"><kbd>🔧 Configuration</kbd></a>
 </p>
 
 Two agents start browser tests while you're running the same suite. All three compete for memory, CPU and ports. Prefix each command with `tgk --group e2e-chrome` and they share one queue, even across different projects.
