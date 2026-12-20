@@ -29,6 +29,8 @@ const OK: Color = Color::Green;
 const WARN: Color = Color::Yellow;
 const BAD: Color = Color::Red;
 const REFRESH: Duration = Duration::from_millis(500);
+const FRAME: Duration = Duration::from_millis(125);
+const MARQUEE_PAUSE_FRAMES: usize = 8;
 const FLASH_FOR: Duration = Duration::from_secs(4);
 const TOAST_MAX_WIDTH: u16 = 64;
 const WIDE_LAYOUT: u16 = 140;
@@ -187,6 +189,8 @@ struct App {
     overlay: Overlay,
     flash: Option<(String, Instant)>,
     home: String,
+    started: Instant,
+    scrolling: std::cell::Cell<bool>,
 }
 
 pub fn run(mode: Mode) -> io::Result<()> {
@@ -203,25 +207,40 @@ pub fn run(mode: Mode) -> io::Result<()> {
         overlay: Overlay::None,
         flash: None,
         home: std::env::var("HOME").unwrap_or_default(),
+        started: Instant::now(),
+        scrolling: std::cell::Cell::new(false),
     };
+    let mut fetched: Option<Instant> = None;
     let result = (|| loop {
-        match remote.dashboard() {
-            Ok(fresh) => {
-                view = fresh;
-                app.offline = None;
+        if fetched.is_none_or(|at| at.elapsed() >= REFRESH) {
+            match remote.dashboard() {
+                Ok(fresh) => {
+                    view = fresh;
+                    app.offline = None;
+                }
+                Err(e) => app.offline = Some(e),
             }
-            Err(e) => app.offline = Some(e),
+            fetched = Some(Instant::now());
         }
         app.clamp(&view);
+        app.scrolling.set(false);
         term.draw(|f| draw(f, &app, &view))?;
-        if !event::poll(REFRESH)? {
+        let until_fetch = fetched.map_or(REFRESH, |at| REFRESH.saturating_sub(at.elapsed()));
+        let wait = if app.scrolling.get() {
+            FRAME.min(until_fetch)
+        } else {
+            until_fetch
+        };
+        if !event::poll(wait)? {
             continue;
         }
         if let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
-            && app.on_key(key, &mut remote, &view) == Next::Quit
         {
-            return Ok(());
+            if app.on_key(key, &mut remote, &view) == Next::Quit {
+                return Ok(());
+            }
+            fetched = None;
         }
     })();
     ratatui::restore();
@@ -710,10 +729,20 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
         .saturating_sub(chrome + fixed.iter().sum::<u16>());
     let command_width = free * 2 / 3;
     let cwd_width = free - command_width;
+    let frame =
+        usize::try_from(app.started.elapsed().as_millis() / FRAME.as_millis()).unwrap_or_default();
+    let fit = |text: &str, width: u16| {
+        let text = tilde(text, &app.home);
+        let width = usize::from(width);
+        if text.chars().count() > width {
+            app.scrolling.set(true);
+        }
+        marquee(&text, width, frame)
+    };
     let rows = g.entries.iter().map(|e| {
         let short_id = &e.id[e.id.len().saturating_sub(8)..];
-        let command = elide_middle(&tilde(&e.command, &app.home), command_width.into());
-        let cwd = elide_start(&tilde(&e.cwd, &app.home), cwd_width.into());
+        let command = fit(&e.command, command_width);
+        let cwd = fit(&e.cwd, cwd_width);
         Row::new(vec![
             entry_state(e),
             Cell::from(short_id.to_string()).fg(MUTED),
@@ -761,25 +790,23 @@ fn tilde(text: &str, home: &str) -> String {
     text.replace(&format!("{home}/"), "~/")
 }
 
-fn elide_middle(text: &str, width: usize) -> String {
-    let len = text.chars().count();
-    if len <= width || width < 3 {
+fn marquee(text: &str, width: usize, frame: usize) -> String {
+    let overflow = text.chars().count().saturating_sub(width);
+    if overflow == 0 {
         return text.to_string();
     }
-    let head = (width - 1) * 3 / 5;
-    let tail = width - 1 - head;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(len - tail).collect();
-    format!("{start}…{end}")
-}
-
-fn elide_start(text: &str, width: usize) -> String {
-    let len = text.chars().count();
-    if len <= width || width < 2 {
-        return text.to_string();
-    }
-    let end: String = text.chars().skip(len - (width - 1)).collect();
-    format!("…{end}")
+    let pause = MARQUEE_PAUSE_FRAMES;
+    let t = frame % (2 * (overflow + pause));
+    let offset = if t < pause {
+        0
+    } else if t < pause + overflow {
+        t - pause
+    } else if t < 2 * pause + overflow {
+        overflow
+    } else {
+        2 * (overflow + pause) - t
+    };
+    text.chars().skip(offset).take(width).collect()
 }
 
 fn draw_scrollbar(f: &mut Frame, area: Rect, len: usize, visible: usize, position: usize) {
@@ -1110,7 +1137,7 @@ fn draw_confirm(f: &mut Frame, msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{elide_middle, elide_start, tilde, wrap_words};
+    use super::{MARQUEE_PAUSE_FRAMES as PAUSE, marquee, tilde, wrap_words};
 
     #[test]
     fn wraps_on_word_boundaries_within_width() {
@@ -1148,19 +1175,23 @@ mod tests {
     }
 
     #[test]
-    fn elide_middle_keeps_head_and_tail_within_width() {
-        let text = "bash ~/src/heporg/wt/hepg/scripts/test-run --infra";
-        let short = elide_middle(text, 20);
-        assert_eq!(short, "bash ~/src/… --infra");
-        assert_eq!(short.chars().count(), 20);
-        assert_eq!(elide_middle("make e2e", 20), "make e2e");
+    fn marquee_pauses_at_each_end_and_bounces() {
+        let text = "abcdefgh";
+        let at = |frame| marquee(text, 5, frame);
+        assert_eq!(at(0), "abcde");
+        assert_eq!(at(PAUSE - 1), "abcde");
+        assert_eq!(at(PAUSE + 1), "bcdef");
+        assert_eq!(at(PAUSE + 3), "defgh");
+        assert_eq!(at(2 * PAUSE + 2), "defgh");
+        assert_eq!(at(2 * PAUSE + 4), "cdefg");
+        assert_eq!(at(2 * PAUSE + 5), "bcdef");
+        assert_eq!(at(2 * PAUSE + 6), "abcde");
+        assert!((0..100).all(|f| at(f).chars().count() == 5));
     }
 
     #[test]
-    fn elide_start_keeps_the_path_suffix() {
-        let short = elide_start("~/src/heporg/wt/hepg-journeys-parallel", 18);
-        assert_eq!(short, "…journeys-parallel");
-        assert_eq!(short.chars().count(), 18);
-        assert_eq!(elide_start("~/src", 18), "~/src");
+    fn marquee_leaves_text_that_fits() {
+        assert_eq!(marquee("make e2e", 20, 37), "make e2e");
+        assert_eq!(marquee("make e2e", 8, 37), "make e2e");
     }
 }
