@@ -186,6 +186,7 @@ struct App {
     suggestion: usize,
     overlay: Overlay,
     flash: Option<(String, Instant)>,
+    home: String,
 }
 
 pub fn run(mode: Mode) -> io::Result<()> {
@@ -201,6 +202,7 @@ pub fn run(mode: Mode) -> io::Result<()> {
         suggestion: 0,
         overlay: Overlay::None,
         flash: None,
+        home: std::env::var("HOME").unwrap_or_default(),
     };
     let result = (|| loop {
         match remote.dashboard() {
@@ -701,8 +703,17 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
         f.render_widget(empty.block(panel(&title, focused)), area);
         return;
     }
+    let fixed = [7, 8, 7, 7, 7, 5, 6];
+    let chrome = 2 + 2 + u16_len(fixed.len() + 1);
+    let free = area
+        .width
+        .saturating_sub(chrome + fixed.iter().sum::<u16>());
+    let command_width = free * 2 / 3;
+    let cwd_width = free - command_width;
     let rows = g.entries.iter().map(|e| {
         let short_id = &e.id[e.id.len().saturating_sub(8)..];
+        let command = elide_middle(&tilde(&e.command, &app.home), command_width.into());
+        let cwd = elide_start(&tilde(&e.cwd, &app.home), cwd_width.into());
         Row::new(vec![
             entry_state(e),
             Cell::from(short_id.to_string()).fg(MUTED),
@@ -711,21 +722,14 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
             Cell::from(or_dash(e.run_ms, fmt_elapsed)),
             Cell::from(cpu_text(e.cpu)),
             Cell::from(or_dash(e.rss, fmt_bytes)),
-            Cell::from(e.command.clone()),
-            Cell::from(e.cwd.clone()).fg(MUTED),
+            Cell::from(command),
+            Cell::from(cwd).fg(MUTED),
         ])
     });
-    let widths = [
-        Constraint::Length(7),
-        Constraint::Length(8),
-        Constraint::Length(7),
-        Constraint::Length(7),
-        Constraint::Length(7),
-        Constraint::Length(5),
-        Constraint::Length(6),
-        Constraint::Fill(2),
-        Constraint::Fill(1),
-    ];
+    let widths = fixed.map(Constraint::Length).into_iter().chain([
+        Constraint::Length(command_width),
+        Constraint::Length(cwd_width),
+    ]);
     let (highlight, symbol) = if focused {
         (SELECTED, "▶ ")
     } else {
@@ -745,6 +749,37 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
     );
     let visible_rows = usize::from(area.height.saturating_sub(3));
     draw_scrollbar(f, area, g.entries.len(), visible_rows, app.entry);
+}
+
+fn tilde(text: &str, home: &str) -> String {
+    if home.is_empty() || home == "/" {
+        return text.to_string();
+    }
+    if text == home {
+        return "~".to_string();
+    }
+    text.replace(&format!("{home}/"), "~/")
+}
+
+fn elide_middle(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len <= width || width < 3 {
+        return text.to_string();
+    }
+    let head = (width - 1) * 3 / 5;
+    let tail = width - 1 - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(len - tail).collect();
+    format!("{start}…{end}")
+}
+
+fn elide_start(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len <= width || width < 2 {
+        return text.to_string();
+    }
+    let end: String = text.chars().skip(len - (width - 1)).collect();
+    format!("…{end}")
 }
 
 fn draw_scrollbar(f: &mut Frame, area: Rect, len: usize, visible: usize, position: usize) {
@@ -1075,7 +1110,7 @@ fn draw_confirm(f: &mut Frame, msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::wrap_words;
+    use super::{elide_middle, elide_start, tilde, wrap_words};
 
     #[test]
     fn wraps_on_word_boundaries_within_width() {
@@ -1101,5 +1136,31 @@ mod tests {
             wrap_words("a supercalifragilistic b", 5),
             ["a", "supercalifragilistic", "b"]
         );
+    }
+
+    #[test]
+    fn tilde_replaces_home_paths_only() {
+        let home = "/home/me";
+        assert_eq!(tilde("bash /home/me/src/run.sh", home), "bash ~/src/run.sh");
+        assert_eq!(tilde("/home/me", home), "~");
+        assert_eq!(tilde("/home/meg/src", home), "/home/meg/src");
+        assert_eq!(tilde("/home/me/a /home/me/b", home), "~/a ~/b");
+    }
+
+    #[test]
+    fn elide_middle_keeps_head_and_tail_within_width() {
+        let text = "bash ~/src/heporg/wt/hepg/scripts/test-run --infra";
+        let short = elide_middle(text, 20);
+        assert_eq!(short, "bash ~/src/… --infra");
+        assert_eq!(short.chars().count(), 20);
+        assert_eq!(elide_middle("make e2e", 20), "make e2e");
+    }
+
+    #[test]
+    fn elide_start_keeps_the_path_suffix() {
+        let short = elide_start("~/src/heporg/wt/hepg-journeys-parallel", 18);
+        assert_eq!(short, "…journeys-parallel");
+        assert_eq!(short.chars().count(), 18);
+        assert_eq!(elide_start("~/src", 18), "~/src");
     }
 }
