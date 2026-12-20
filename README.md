@@ -94,6 +94,14 @@ Wide terminals (140+ columns) put system load and suggestions in a sidebar; narr
 
 ## For agents and scripts
 
+Give your coding agent the tgk skill so it wraps heavy commands, picks sensible groups, follows its queue position, and leaves shared limits alone unless you ask:
+
+```sh
+npx skills add heynemann/tgk-rs
+```
+
+It installs [`skills/tgk`](skills/tgk/SKILL.md) for Claude Code, Codex, Cursor, OpenCode and the other agents the [skills CLI](https://github.com/vercel-labs/skills) supports. `tgk --help` points agents there too.
+
 With `--json`, or whenever stderr is not a terminal, `tgk` writes one JSON event per line to **stderr**. Your command's own stdout and stderr pass through untouched.
 
 ```console

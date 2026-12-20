@@ -17,7 +17,9 @@ Run a command under a group's concurrency limit:
   --json              NDJSON progress events on stderr (default when stderr is not a TTY)
   --wait-timeout <d>  give up waiting after <d> (e.g. 30s, 10m) with exit 124
 
-Exit codes: the command's own code; 124 timeout, 125 tgk error, 126 kicked.";
+Exit codes: the command's own code; 124 timeout, 125 tgk error, 126 kicked.
+
+For a skill on how to use tgk, get it with `npx skills add heynemann/tgk-rs`.";
 
 #[derive(Parser)]
 #[command(name = "tgk", version, about = "Test gatekeeper: limit concurrent test runs per group", after_help = RUN_HELP)]
