@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 316 144" width="316" height="144" role="img" aria-labelledby="title">
+  <title id="title">tgk — Test Gatekeeper</title>
+  <rect width="316" height="144" rx="32" fill="#fff"/>
+  <g fill="#101c2c">
+    <rect x="14" y="14" width="80" height="116" rx="23"/>
+    <path d="M124 29h19v18h18v16h-18v24q0 7 8 7h10v16h-14q-23 0-23-22V63h-12V47h12Z"/>
+    <path fill-rule="evenodd" d="M215 47h18v54q0 32-34 32-17 0-29-9l8-14q10 7 21 7 16 0 16-15v-3q-7 8-19 8c-17 0-29-13-29-31s12-31 29-31q12 0 19 9Zm-15 15a14 14 0 1 0 0 28 14 14 0 1 0 0-28Z"/>
+    <path d="M244 23h19v47l19-23h22l-24 27 25 36h-23l-15-23-4 5v18h-19Z"/>
+  </g>
+  <g stroke-width="12" stroke-linecap="round" fill="none">
+    <path d="M38 40h32" stroke="#ff746c"/>
+    <path d="M38 69h8m16 0h8" stroke="#ffbf47"/>
+    <path d="M38 99h35m-12-12 12 12-12 12" stroke="#39dfb4" stroke-linejoin="round"/>
+  </g>
+</svg>

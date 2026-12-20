@@ -1,47 +1,55 @@
-<div align="center">
+<h1 align="center">
+  <img src="docs/img/tgk.svg" alt="tgk — Test Gatekeeper" width="190">
+</h1>
 
-# tgk
+<p align="center"><strong>Limit concurrent test runs across terminals and coding agents on your machine.</strong></p>
 
-**A traffic light for the test runs on your laptop.**
+<p align="center">
+  <a href="https://github.com/heynemann/tgk-rs/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/heynemann/tgk-rs?style=flat-square&amp;logo=github&amp;labelColor=243144&amp;color=087f69"></a>
+  <a href="https://github.com/heynemann/tgk-rs/actions/workflows/ci.yml"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/heynemann/tgk-rs/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;logo=githubactions&amp;logoColor=white&amp;labelColor=243144"></a>
+  <a href="#install"><img alt="Install with Homebrew" src="https://img.shields.io/badge/Homebrew-tgk-b45309?style=flat-square&amp;logo=homebrew&amp;logoColor=white&amp;labelColor=243144"></a>
+  <a href="#install"><img alt="macOS and Linux" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-086b95?style=flat-square&amp;labelColor=243144"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.88 or newer" src="https://img.shields.io/badge/Rust-1.88%2B-b5442b?style=flat-square&amp;logo=rust&amp;labelColor=243144"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-6854ab?style=flat-square&amp;labelColor=243144"></a>
+</p>
 
-Your machine runs out of CPU, memory and ports long before your agents and terminals run out of ideas. Six Chrome E2E suites, three Docker integration stacks and a benchmark all at once give you flaky failures, swapping and meaningless numbers.
+<p align="center">
+  <a href="#install">📦&nbsp;Install</a> &emsp;
+  <a href="#quick-start">🚦&nbsp;Quick&nbsp;start</a> &emsp;
+  <a href="#examples">🧪&nbsp;Examples</a> &emsp;
+  <a href="#the-dashboard">📊&nbsp;Dashboard</a> &emsp;
+  <a href="#for-agents-and-scripts">🤖&nbsp;Agents</a> &emsp;
+  <a href="#configuration">🔧&nbsp;Configuration</a>
+</p>
 
-`tgk` puts a per-group concurrency limit in front of any command. Runs over the limit wait their turn in a queue, and you see where they stand.
+Two agents start browser tests while you're running the same suite. All three compete for memory, CPU and ports. Prefix each command with `tgk --group e2e-chrome` and they share one queue, even across different projects.
 
-[![CI](https://github.com/heynemann/tgk-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/heynemann/tgk-rs/actions/workflows/ci.yml)
-![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
+**You choose how many run at once.** The rest wait in order. Your command still runs in your terminal, with its usual environment, output and exit code.
 
-</div>
-
-```console
-$ tgk --group e2e-chrome make e2e
-tgk: e2e-chrome · #2 in queue · 2/2 running · waited 41s · eta ~1m12s
-```
-
-- **Works with any command.** Prefix it with `tgk --group <name>`; nothing else in your setup changes.
-- **You choose the groups.** `e2e-chrome`, `docker-integration`, `heavy`, `bench-backend`: each one gets its own limit.
-- **Built for agents too.** `--json` emits NDJSON progress events, and every setting can be changed from the CLI.
-- **A live dashboard.** Queues, wait and run times, CPU and memory per group, timeouts, and suggestions to raise or lower each limit.
-- **Small and fast.** A single Rust binary of about 4 MB. The server idles at 0% CPU and about 7 MB of memory.
-- **Restart-safe.** Queues live in SQLite. If the server restarts, running commands keep running and waiting ones keep their place.
-
----
+<p align="center">
+  <img src="docs/img/queue.png" width="640" alt="Two terminals sharing the demo group: sleep holds the only slot, so echo is first in line and has waited two seconds.">
+</p>
 
 ## Install
+
+With **Homebrew** on macOS or Linux:
 
 ```sh
 brew install heynemann/tap/tgk
 ```
 
 <details>
-<summary>Other ways</summary>
+<summary>Prebuilt binaries or a source install</summary>
+
+Download a binary for macOS or Linux (arm64 or x86_64) from the [latest release](https://github.com/heynemann/tgk-rs/releases/latest), or use the installer:
 
 ```sh
-# Prebuilt binary (macOS arm64/x86_64, Linux arm64/x86_64)
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/heynemann/tgk-rs/releases/latest/download/tgk-installer.sh | sh
+```
 
-# From source (Rust 1.88+)
+To build from source with Rust 1.88 or newer:
+
+```sh
 cargo install --git https://github.com/heynemann/tgk-rs --locked
 ```
 
@@ -49,176 +57,230 @@ cargo install --git https://github.com/heynemann/tgk-rs --locked
 
 ## Quick start
 
-**1. Start the server** in a terminal you keep open. It shows the dashboard:
+Open two terminals side by side. You don't need a test project or a configuration file.
+
+**Terminal 1** — start the server in the background, then hold the only slot in a new group for ten seconds:
 
 ```sh
-tgk server
+tgk server --daemon
+tgk --group demo -- sleep 10
 ```
 
-Prefer it in the background? `tgk server --daemon` starts a headless server, waits until it accepts connections, and returns (log: `server.log` next to the database). Both `--daemon` and `--headless` exit 0 without doing anything if a server is already running, so scripts and agents can call them freely.
-
-With a server already running, `tgk server` in a terminal opens a dashboard **attached** to it instead of starting a second server. Quitting an attached dashboard leaves the server and its queues untouched, and an attached dashboard reconnects on its own if the server restarts.
-
-**2. Prefix your commands** with a group. Everything after the flags is your command, unchanged:
+**Terminal 2** — while `sleep` is still running, join the same group:
 
 ```sh
-tgk --group e2e-chrome make e2e
-tgk --group docker-integration go test ./integration/...
-tgk --group bench-backend -- ./scripts/bench.sh --iterations 50
+tgk --group demo -- echo "My turn"
 ```
 
-A new group starts with a limit of **1**. Raise it in the dashboard with `+`, or from the CLI:
+You'll see `#1 in queue` until `sleep` finishes. Then `My turn` prints. If it prints immediately, run the two commands closer together.
+
+New groups start with **one slot**. To let two browser suites run side by side, set the limit once and wrap your usual command:
 
 ```sh
-tgk config set group.e2e-chrome.max 3
+tgk config set group.e2e-chrome.max 2
+tgk --group e2e-chrome -- make e2e
 ```
 
-That's it. Runs over the limit wait in line, and you see your position, how long you've waited and an estimate of the time left.
+The third run waits. Use `tgk status` for a snapshot or `tgk server` to open the [live dashboard](#the-dashboard).
+
+## Examples
+
+**Choose a group by what the commands compete for.** If two projects need the same database port, give them the same group. Different groups have independent limits, so a busy browser queue won't hold up a database test.
+
+| Goal | Command |
+| --- | --- |
+| Share the browser limit with another project | `tgk --group e2e-chrome -- npx playwright test` |
+| Run one Docker integration suite at a time | `tgk --group docker-integration -- go test ./integration/...` |
+| Keep benchmarks from overlapping each other | `tgk --group bench -- cargo bench` |
+| Give up after five minutes **in the queue** | `tgk --group e2e-chrome --wait-timeout 5m -- make e2e` |
+| Stop browser runs after 30 minutes **of execution** | `tgk config set group.e2e-chrome.max_runtime 30m` |
+
+Put `tgk` options before `--` and your command and its arguments after it. Only wrapped commands count toward a limit.
+
+### Pause and resume a queue
+
+Set the limit to `0` to stop new runs from starting. Running commands finish normally. Restore the limit to resume the queue.
+
+```sh
+tgk config set group.e2e-chrome.max 0
+tgk status --group e2e-chrome
+```
+
+```sh
+tgk config set group.e2e-chrome.max 2
+```
+
+> [!TIP]
+> Limits are shared across terminals and agents using the same server. Check `tgk status` before creating a new group or changing an existing limit.
 
 ## The dashboard
 
-<p align="center"><img alt="tgk server dashboard: groups with limits, running and waiting counts, the selected group's queue, live CPU and memory gauges with a five-minute chart, and suggestions" src="docs/img/dashboard.png" width="900"></p>
+Run `tgk server` in a terminal. It starts a server if needed or attaches to the one already running.
+
+<p align="center"><img alt="tgk dashboard: two Chrome suites running, two waiting, a paused group, CPU and memory history, and a suggestion to raise the Chrome limit from two to three." src="docs/img/dashboard.png" width="900"></p>
+
+In the selected `e2e-chrome` row, **MAX 2**, **RUN 2** and **WAIT 2** mean both slots are full and two runs are waiting. Press `+` to let the next run start, or leave the limit alone. Suggestions never change a limit without your approval.
 
 | Key | Action |
 | --- | --- |
-| `↑` `↓` / `j` `k` | Select a group or an entry |
-| `tab` / `←` `→` | Switch between the groups and entries panes |
-| `+` / `-` | Raise or lower the selected group's limit (`0` pauses the group) |
-| `r` | Set the selected group's maximum runtime |
-| `x` | Kick the selected entry (asks first) |
-| `[` / `]` | Move a waiting entry up or down the queue |
-| `a` / `d` / `n` | Accept, dismiss, or go to the next suggestion |
-| `s` | Server settings |
-| `h` | Change history, including changes made from the CLI by agents (`↑` `↓` to scroll) |
-| `q` | Quit. Queues are kept, and CLIs reconnect when the server comes back |
+| `↑` `↓` or `j` `k` | Select a group or entry |
+| `Tab` or `←` `→` | Switch between groups and entries |
+| `+` `-` | Raise or lower the selected group's limit (`0` pauses it) |
+| `r` | Set the group's maximum runtime |
+| `x` | Remove a waiting entry or stop a running one, with confirmation |
+| `[` `]` | Move a waiting entry up or down |
+| `a` `d` `n` | Accept, dismiss or skip to the next suggestion |
+| `s` `h` | Open server settings or change history |
+| `?` `Esc` | Show help or close a dialog |
+| `q` | Quit the dashboard |
 
-Wide terminals (140+ columns) put system load and suggestions in a sidebar; narrower ones stack them underneath. Colors follow [`NO_COLOR`](https://no-color.org). Run `tgk server --headless` (or start it without a TTY) for a plain log instead of the dashboard.
+**Quitting an attached dashboard leaves the server running.** If the dashboard started the server itself, `q` stops it. Running commands continue, and clients try to reconnect when you restart the server.
+
+<details>
+<summary>Background mode, logs and terminal settings</summary>
+
+- `tgk server --daemon` starts a background server and returns once it accepts connections. Logs go to `server.log` next to the database.
+- `tgk server --headless` stays in the foreground and logs to stderr. Without a TTY, `tgk server` also runs without a dashboard.
+- Both `--daemon` and `--headless` exit successfully if the server is already running. An attached dashboard reconnects automatically after a restart.
+- At 140 columns or wider, system load and suggestions move to a sidebar. Set [`NO_COLOR`](https://no-color.org) to disable colors.
+
+</details>
 
 ## For agents and scripts
 
-Give your coding agent the tgk skill so it wraps heavy commands, picks sensible groups, follows its queue position, and leaves shared limits alone unless you ask:
+Install the [tgk skill](skills/tgk/SKILL.md) for Claude Code, Codex, Cursor, OpenCode or another [supported agent](https://github.com/vercel-labs/skills):
 
 ```sh
 npx skills add heynemann/tgk-rs
 ```
 
-It installs [`skills/tgk`](skills/tgk/SKILL.md) for Claude Code, Codex, Cursor, OpenCode and the other agents the [skills CLI](https://github.com/vercel-labs/skills) supports. `tgk --help` points agents there too.
+The skill tells agents to reuse existing groups, follow queued runs instead of retrying them, and leave shared limits alone unless you ask.
 
-With `--json`, or whenever stderr is not a terminal, `tgk` writes one JSON event per line to **stderr**. Your command's own stdout and stderr pass through untouched.
+### Read progress as JSON
 
-```console
-$ tgk --group e2e-chrome --json make e2e
-{"event":"queued","id":"01JF…","group":"e2e-chrome","position":2,"running":2,"max":2,"waited_ms":0,"eta_ms":72000,"ts":1766…}
-{"event":"waiting","id":"01JF…","group":"e2e-chrome","position":1,"running":2,"max":2,"waited_ms":5004,"eta_ms":31000,"ts":1766…}
-{"event":"started","id":"01JF…","group":"e2e-chrome","waited_ms":38211,"child_pid":48517,"ts":1766…}
-…your command's output…
-{"event":"exited","id":"01JF…","group":"e2e-chrome","code":0,"run_ms":61002,"ts":1766…}
+```sh
+tgk --group demo --json -- echo "My turn"
 ```
 
-| Event | When |
-| --- | --- |
-| `queued` | First position report |
-| `position` | Your position, the group's limit or its running count changed |
-| `waiting` | Heartbeat every 5 s while you wait, with `waited_ms` and `eta_ms` |
-| `started` | Your command was launched (`child_pid`) |
-| `exited` | Your command finished (`code`, `run_ms`) |
-| `kicked` / `runtime_timeout` | Someone kicked the run, or it passed the group's `max_runtime` |
-| `wait_timeout` | `--wait-timeout` ran out |
-| `reconnecting` / `reconnected` / `untracked` | The server went away and came back, or stayed away while your command keeps running |
-| `cancelled` / `error` | You were signalled while waiting, or something went wrong (`message`) |
+`tgk` writes one JSON event per line to **stderr** when you pass `--json` or when stderr isn't a terminal. Your command's stdout and stderr pass through unchanged, so its own stderr can appear alongside the events.
 
-`eta_ms` is estimated from the group's median run time over its history. It is left out until there is history.
+<details>
+<summary>Sample events and field reference</summary>
+
+With a free slot, the first event is `started`. The command prints `My turn` on stdout. On stderr you'll see:
+
+```jsonl
+{"child_pid":40889,"event":"started","group":"demo","id":"01MAACH5ACZR2779RFYXVZ3J1F","ts":1797792503118,"waited_ms":1}
+{"code":0,"event":"exited","group":"demo","id":"01MAACH5ACZR2779RFYXVZ3J1F","run_ms":100,"ts":1797792503218}
+```
+
+| Event | Meaning |
+| --- | --- |
+| `queued` | First queue report: `position`, `running`, `max`, `waited_ms` |
+| `position` | Position, limit or running count changed |
+| `waiting` | Progress update every five seconds while waiting |
+| `started` | Command launched (`child_pid`, `waited_ms`) |
+| `exited` | Command finished (`code`, `run_ms`) |
+| `kicked` / `runtime_timeout` | Run removed or stopped, or the group's `max_runtime` elapsed |
+| `wait_timeout` | `--wait-timeout` elapsed before the run could start |
+| `reconnecting` / `reconnected` | Server connection lost or restored |
+| `untracked` | Server stayed unavailable; the command continues unmanaged |
+| `cancelled` / `error` | Signalled while waiting, or an error occurred (`message` on error) |
+
+Queue reports include `eta_ms` once the group has enough run history to estimate the wait from its median runtime.
+
+</details>
 
 ### Exit codes
 
-`tgk` passes your command's exit code through unchanged (a signal becomes `128 + n`). It reserves three codes of its own:
+`tgk` passes through the command's exit code (`128 + n` for signal `n`). It also uses these codes for its own outcomes:
 
 | Code | Meaning |
 | --- | --- |
-| `124` | Timed out: `--wait-timeout` ran out, or the run passed the group's `max_runtime` |
-| `125` | tgk error: no server running, bad arguments, invalid group |
-| `126` | Kicked from the dashboard or with `tgk kick` |
+| `124` | Queue wait or runtime limit exceeded |
+| `125` | No server, invalid group or other `tgk` error |
+| `126` | Removed or stopped from the dashboard or with `tgk kick` |
 
-### Everything is scriptable
+### Manage queues from the CLI
 
-Anything you can do in the dashboard, you can do from the CLI. Every command accepts `--json`.
+Admin commands accept `--json` and return a single JSON object on **stdout**. Use `tgk status` to find an entry ID and `tgk suggestions` to find a suggestion ID.
 
 ```sh
-tgk status [--group <name>] [--json]       # groups, limits, running and waiting entries
-tgk config list | get <key> | set <key> <value>
-tgk kick <entry-id>                         # remove a waiting run, or stop a running one
-tgk move <entry-id> --to 1                  # reorder the queue
-tgk suggestions [accept <id> | dismiss <id>]
+tgk status --group e2e-chrome --json
+tgk config list
+tgk config get group.e2e-chrome.max
+tgk suggestions
 ```
 
-Every change, from the dashboard or the CLI, is written to an audit log with who made it (pid, command line, cwd). It pops up as a toast in the dashboard and appears in the history view (`h`).
+| Action | Command |
+| --- | --- |
+| Move a waiting run to the front | `tgk move <entry-id> --to 1` |
+| Remove a waiting run or stop a running one | `tgk kick <entry-id>` |
+| Apply a suggested limit | `tgk suggestions accept <id>` |
+| Dismiss a suggestion | `tgk suggestions dismiss <id>` |
+
+Press `h` in the dashboard to see changes made there or from the CLI, including the process ID, command line and working directory. See the [admin reference](skills/tgk/references/admin.md) for JSON fields and examples.
 
 ## Configuration
 
-| Key | Default | What it does |
-| --- | --- | --- |
-| `group.<name>.max` | `1` | Concurrent runs allowed in the group. `0` pauses it: runs queue up but none start. |
-| `group.<name>.max_runtime` | `none` | Stop runs that take longer than this, e.g. `30m` |
-| `server.kick_grace` | `10s` | How long a kicked or timed-out run gets after SIGTERM before SIGKILL |
-| `server.reclaim_window` | `30s` | After a server restart, how long queue entries wait for their CLI to reattach |
-| `cli.retry_window` | `5m` | How long a CLI keeps trying to reach a server that went away |
-| `server.retention` | `30d` | History, audit log and idle groups older than this are pruned |
+Use `tgk config set <key> <value>`. Setting a limit creates the group if it doesn't exist. Group names are 1–64 characters long. Start with `a`–`z` or `0`–`9`; after that, `-` and `_` are also allowed.
 
-Durations accept `1500ms`, `30s`, `5m`, `1h` and `2d`; a bare number means seconds. Group names use lowercase letters, digits, `-` and `_`.
+| Key | Default | What it controls |
+| --- | --- | --- |
+| `group.<name>.max` | `1` | Concurrent runs allowed; `0` pauses new starts |
+| `group.<name>.max_runtime` | `none` | Time a command can run before it's stopped |
+| `server.kick_grace` | `10s` | Time between SIGTERM and SIGKILL for kicks and timeouts |
+| `server.reclaim_window` | `30s` | Time for a client to reclaim its entry after a server restart |
+| `cli.retry_window` | `5m` | How long a client tries to reconnect |
+| `server.retention` | `30d` | How long to keep history, audit logs and idle groups |
+
+Durations accept `1500ms`, `30s`, `5m`, `1h` and `2d`. A bare number means seconds.
 
 ## How it works
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/how-it-works-dark.svg">
-  <img alt="Sequence: your terminal enqueues with tgk server, waits for its position, is granted a slot, spawns your command, reports started and exited, then exits with your command's code" src="docs/img/how-it-works-light.svg" width="660">
+  <img alt="The CLI queues with the server, waits for a slot, launches the command locally, reports its result and returns the command's exit code." src="docs/img/how-it-works-light.svg" width="660">
 </picture>
 
-- **The CLI runs your command, not the server.** Your environment, working directory, terminal, stdin and exit code behave exactly as if you had run it yourself. Ctrl-C and Ctrl-Z work as usual.
-- **A slot belongs to a connection.** If the CLI dies in any way, even `kill -9`, the kernel closes its socket and the slot is freed at once. No heartbeats, no stale locks.
-- **Kicks stop the whole tree.** Each command runs in its own process group, so `make`'s children and grandchildren get the signal too.
-- **Restart-safe.** Queue entries persist in SQLite. If the server restarts, running commands are never interrupted: CLIs reconnect and reattach with their id, and waiting runs keep their place in line.
-- **Suggestions, never surprises.** Every 30 s the server looks at the last 5 minutes of system load:
-  - raise a limit by 1 when runs waited while CPU and memory had headroom;
-  - lower one by 1 when the machine is overloaded or swapping.
-
-  Nothing changes until you accept a suggestion.
+- **The CLI runs your command.** Your working directory, environment, stdin and terminal stay the same. Ctrl-C and Ctrl-Z work as usual.
+- **A connection holds a slot.** If the CLI dies, the kernel closes its socket and the server frees the slot. No stale lock files.
+- **Kicks target the process group.** Children and grandchildren in that group get the signal too.
+- **Queues survive restarts.** The server stores entries in SQLite. Clients reconnect with their entry IDs to reclaim running slots and queue positions within the reclaim window.
+- **Suggestions use system load.** Every 30 seconds, the server reviews the last five minutes. It suggests raising a limit when runs waited despite spare CPU and memory, or lowering one when the machine was overloaded or swapping.
 
 <details>
-<summary>Where things live</summary>
+<summary>Database and socket locations</summary>
 
 | | Linux | macOS |
 | --- | --- | --- |
-| Database | `$XDG_STATE_HOME/tgk/state.db` (`~/.local/state/tgk`) | `~/Library/Application Support/tgk/state.db` |
+| Database | `$XDG_STATE_HOME/tgk/state.db` | `~/Library/Application Support/tgk/state.db` |
 | Socket | `$XDG_RUNTIME_DIR/tgk/tgk.sock` | `~/Library/Application Support/tgk/tgk.sock` |
 
-Set `TGK_HOME` to put both in one directory. The socket is only accessible to your user (`0600`), and there is one server per user.
+On Linux, the state directory defaults to `~/.local/state/tgk`. If `XDG_RUNTIME_DIR` is unset, the socket lives next to the database. Set `TGK_HOME` for both the server and clients to put both files in a directory of your choice. The socket is private to your user (`0600`).
 
 </details>
 
 ## FAQ
 
-**Do I need to change my test scripts?**
-No. `tgk` wraps the command; your Makefile, `package.json` scripts or agent prompts just add the prefix.
+**Do I need to change my test scripts?** No. Add the prefix where you invoke the command. The test runner doesn't need to know about `tgk`.
 
-**What happens if the server isn't running?**
-New `tgk --group …` calls fail fast with exit code `125` and tell you to run `tgk server`, so a missing server never goes unnoticed.
+**What if the server isn't running?** New runs fail immediately with code `125`. Run `tgk server --daemon` and retry.
 
-**Does it measure Docker containers?**
-Per-run CPU and memory cover your command's own process tree. Containers run inside the Docker daemon, so they only show up in the system-wide numbers. The suggestions use the system-wide numbers.
+**Does it measure Docker containers?** Per-run CPU and memory cover your command's process tree. Containers run under the Docker daemon, so their load appears only in the system-wide numbers used for suggestions.
 
-**Is it for CI?**
-No. CI runners already have concurrency controls. `tgk` is for the one machine where humans, editors and agents all compete for the same CPU: yours.
+**Is this for CI?** `tgk` is for local work. Use your CI provider's concurrency controls to coordinate jobs across runners.
 
 ## Development
 
 ```sh
-make check   # rustfmt check, clippy pedantic (-D warnings), tests, cargo deny
-make test    # unit tests + end-to-end tests against a real headless server
+make check   # formatting, Clippy, tests and cargo-deny
+make test    # unit and end-to-end tests against a real headless server
 make lint
 make fmt
 ```
 
-The design is written up in [`docs/PLAN.md`](docs/PLAN.md). Releases are built by [cargo-dist](https://opensource.axo.dev/cargo-dist/) when a `v*` tag is pushed.
+See the [design notes](docs/PLAN.md). [cargo-dist](https://axodotdev.github.io/cargo-dist/) builds releases when a `v*` tag is pushed.
 
 ## License
 
