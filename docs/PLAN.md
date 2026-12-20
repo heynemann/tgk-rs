@@ -163,6 +163,12 @@ carried by text as well as color.
 Destructive actions (kick) ask for confirmation; Esc closes any overlay; toasts
 auto-dismiss after 4s.
 
+Built from ratatui widgets: `Table` (groups, entries, history, help), `List`
+(suggestions, settings), `LineGauge` (CPU/memory), `Chart` (5-minute load),
+`Scrollbar`, and `Clear` + `Block` popups. Terminals 140+ columns wide get a
+sidebar; narrower ones stack system load and suggestions underneath. Honors
+`NO_COLOR`.
+
 ## Distribution
 
 Repository `heynemann/tgk-rs`. Own tap `heynemann/homebrew-tap`; cargo-dist

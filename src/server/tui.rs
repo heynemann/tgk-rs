@@ -8,8 +8,13 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style, Stylize},
+    symbols::Marker,
     text::{Line, Span},
-    widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{
+        Axis, Block, Cell, Chart, Clear, Dataset, GraphType, LineGauge, List, ListItem, ListState,
+        Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
+        TableState, Wrap,
+    },
 };
 
 use super::{Shared, db::AuditRow, state::SETTINGS};
@@ -27,6 +32,14 @@ const BAD: Color = Color::Red;
 const REFRESH: Duration = Duration::from_millis(500);
 const FLASH_FOR: Duration = Duration::from_secs(4);
 const TOAST_MAX_WIDTH: u16 = 64;
+const WIDE_LAYOUT: u16 = 140;
+const SIDE_WIDTH: u16 = 40;
+const SYSTEM_HEIGHT: u16 = 13;
+const CPU_COLOR: Color = Color::Cyan;
+const SELECTED: Style = Style::new()
+    .bg(Color::Indexed(237))
+    .add_modifier(Modifier::BOLD);
+const MEM_COLOR: Color = Color::Magenta;
 
 fn u16_len(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
@@ -39,16 +52,33 @@ struct View {
     swap: Option<u64>,
     ncpu: usize,
     total_mem: u64,
+    cpu_history: Vec<(f64, f64)>,
+    mem_history: Vec<(f64, f64)>,
     suggestions: Vec<Suggestion>,
     audit: Vec<AuditRow>,
     toast: Option<String>,
     settings: Vec<(String, String)>,
 }
 
+fn seconds_ago(now: u64, ts: u64) -> f64 {
+    -f64::from(u32::try_from(now.saturating_sub(ts) / 1000).unwrap_or(u32::MAX))
+}
+
 fn snapshot(shared: &Shared) -> View {
     let s = shared.lock().unwrap();
     let last = s.sys.back();
+    let now = now_ms();
     View {
+        cpu_history: s
+            .sys
+            .iter()
+            .map(|p| (seconds_ago(now, p.ts), p.cpu))
+            .collect(),
+        mem_history: s
+            .sys
+            .iter()
+            .map(|p| (seconds_ago(now, p.ts), p.mem))
+            .collect(),
         groups: s.status(None),
         cpu: last.map(|l| l.cpu),
         mem: last.map(|l| l.mem),
@@ -74,7 +104,7 @@ enum Focus {
 enum Overlay {
     None,
     Help,
-    History,
+    History(usize),
     Settings(usize),
     Input {
         title: String,
@@ -172,7 +202,8 @@ impl App {
         }
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::None => return self.on_dashboard_key(key, shared, view),
-            Overlay::Help | Overlay::History => {}
+            Overlay::Help => {}
+            Overlay::History(scroll) => self.on_history_key(key, scroll, view),
             Overlay::Settings(selected) => self.on_settings_key(key, selected, view),
             Overlay::Input {
                 title,
@@ -185,6 +216,15 @@ impl App {
             }
         }
         Next::Stay
+    }
+
+    fn on_history_key(&mut self, key: KeyEvent, scroll: usize, view: &View) {
+        let last = view.audit.len().saturating_sub(1);
+        self.overlay = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => Overlay::History(scroll.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Overlay::History((scroll + 1).min(last)),
+            _ => Overlay::None,
+        };
     }
 
     fn on_settings_key(&mut self, key: KeyEvent, selected: usize, view: &View) {
@@ -263,7 +303,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => return self.ask_quit(view),
             KeyCode::Char('?') => self.overlay = Overlay::Help,
-            KeyCode::Char('h') => self.overlay = Overlay::History,
+            KeyCode::Char('h') => self.overlay = Overlay::History(0),
             KeyCode::Char('s') => self.overlay = Overlay::Settings(0),
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => self.toggle_focus(),
             KeyCode::Up | KeyCode::Char('k') => self.select_previous(),
@@ -437,13 +477,23 @@ fn load_color(pct: f64) -> Color {
 fn draw(f: &mut Frame, app: &App, view: &View) {
     let [main, footer] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
-    let [left, right] =
-        Layout::horizontal([Constraint::Min(60), Constraint::Length(36)]).areas(main);
-    let groups_height = (u16_len(view.groups.len()) + 3).clamp(5, (left.height / 2).max(5));
+    let (queues, system_area, suggestions_area) = if main.width >= WIDE_LAYOUT {
+        let [queues, side] =
+            Layout::horizontal([Constraint::Min(80), Constraint::Length(SIDE_WIDTH)]).areas(main);
+        let [system, suggestions] =
+            Layout::vertical([Constraint::Length(SYSTEM_HEIGHT), Constraint::Min(4)]).areas(side);
+        (queues, system, suggestions)
+    } else {
+        let [queues, bottom] =
+            Layout::vertical([Constraint::Min(8), Constraint::Length(SYSTEM_HEIGHT)]).areas(main);
+        let [system, suggestions] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(bottom);
+        (queues, system, suggestions)
+    };
+    let groups_height = (u16_len(view.groups.len()) + 3).clamp(5, (queues.height / 2).max(5));
     let [groups_area, entries_area] =
-        Layout::vertical([Constraint::Length(groups_height), Constraint::Min(4)]).areas(left);
-    let [system_area, suggestions_area] =
-        Layout::vertical([Constraint::Length(7), Constraint::Min(4)]).areas(right);
+        Layout::vertical([Constraint::Length(groups_height), Constraint::Min(4)]).areas(queues);
 
     draw_groups(f, app, view, groups_area);
     draw_entries(f, app, view, entries_area);
@@ -482,7 +532,7 @@ fn draw_toast(f: &mut Frame, app: &App, view: &View, main: Rect) {
     f.render_widget(Clear, area);
     let block = Block::bordered()
         .border_style(Style::new().fg(color))
-        .padding(ratatui::widgets::Padding::horizontal(1));
+        .padding(Padding::horizontal(1));
     f.render_widget(
         Paragraph::new(msg).wrap(Wrap { trim: true }).block(block),
         area,
@@ -553,7 +603,7 @@ fn draw_groups(f: &mut Frame, app: &App, view: &View, area: Rect) {
             "TIMEOUTS",
         ]))
         .block(panel("Groups", focused))
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .row_highlight_style(SELECTED)
         .highlight_symbol("▶ ");
     f.render_stateful_widget(
         table,
@@ -613,7 +663,7 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
         Constraint::Fill(1),
     ];
     let (highlight, symbol) = if focused {
-        (Style::new().add_modifier(Modifier::REVERSED), "▶ ")
+        (SELECTED, "▶ ")
     } else {
         (Style::new(), "  ")
     };
@@ -629,75 +679,144 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
         area,
         &mut TableState::default().with_selected(Some(app.entry)),
     );
+    let visible_rows = usize::from(area.height.saturating_sub(3));
+    draw_scrollbar(f, area, g.entries.len(), visible_rows, app.entry);
 }
 
-fn bar(label: &str, pct: Option<f64>, width: u16) -> Line<'static> {
-    let Some(pct) = pct else {
-        return Line::from(format!("{label:<5}sampling…")).fg(MUTED);
-    };
-    let target = pct / 100.0 * f64::from(width);
-    let filled = (0..width)
-        .take_while(|i| f64::from(*i) + 0.5 < target)
-        .count();
-    let empty = usize::from(width) - filled;
-    Line::from(vec![
-        Span::raw(format!("{label:<5}")),
-        Span::styled("█".repeat(filled), Style::new().fg(load_color(pct))),
-        Span::styled("░".repeat(empty), Style::new().fg(MUTED)),
-        Span::raw(format!(" {pct:>3.0}%")),
-    ])
+fn draw_scrollbar(f: &mut Frame, area: Rect, len: usize, visible: usize, position: usize) {
+    if len <= visible {
+        return;
+    }
+    let mut state = ScrollbarState::new(len).position(position);
+    f.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::new().fg(MUTED)),
+        area.inner(Margin::new(0, 1)),
+        &mut state,
+    );
+}
+
+fn gauge(label: &str, pct: Option<f64>, color: Color) -> LineGauge<'static> {
+    let gauge = LineGauge::default()
+        .filled_symbol("█")
+        .unfilled_symbol("░")
+        .unfilled_style(Style::new().fg(MUTED));
+    match pct {
+        Some(pct) => gauge
+            .ratio((pct / 100.0).clamp(0.0, 1.0))
+            .label(Line::from(format!("{label} {pct:>3.0}% ")).fg(color))
+            .filled_style(Style::new().fg(load_color(pct))),
+        None => gauge.label(Line::from(format!("{label}  …  ")).fg(color)),
+    }
 }
 
 fn draw_system(f: &mut Frame, view: &View, area: Rect) {
-    let width = area.width.saturating_sub(13);
+    let block = panel("System · last 5 min", false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [cpu, mem, chart, facts] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(gauge("CPU", view.cpu, CPU_COLOR), cpu);
+    f.render_widget(gauge("MEM", view.mem, MEM_COLOR), mem);
+    draw_load_chart(f, view, chart);
     let ram = if view.total_mem > 0 {
         fmt_bytes(view.total_mem)
     } else {
         "-".into()
     };
-    let lines = vec![
-        bar("CPU", view.cpu, width),
-        bar("MEM", view.mem, width),
-        Line::from(format!("SWAP {}", or_dash(view.swap, fmt_bytes))).fg(MUTED),
-        Line::from(format!("{} cores · {ram} RAM", view.ncpu)).fg(MUTED),
+    let swap = or_dash(view.swap, fmt_bytes);
+    let summary = format!("{} cores · {ram} RAM · swap {swap}", view.ncpu);
+    f.render_widget(Paragraph::new(summary).fg(MUTED), facts);
+}
+
+fn draw_load_chart(f: &mut Frame, view: &View, area: Rect) {
+    let datasets = vec![
+        Dataset::default()
+            .name("cpu")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(CPU_COLOR))
+            .data(&view.cpu_history),
+        Dataset::default()
+            .name("mem")
+            .marker(Marker::Braille)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(MEM_COLOR))
+            .data(&view.mem_history),
     ];
-    f.render_widget(Paragraph::new(lines).block(panel("System", false)), area);
+    let chart = Chart::new(datasets)
+        .x_axis(Axis::default().bounds([-300.0, 0.0]))
+        .y_axis(Axis::default().bounds([0.0, 100.0]))
+        .legend_position(None);
+    f.render_widget(chart, area);
+}
+
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
+fn suggestion_item(s: &Suggestion, width: usize) -> ListItem<'static> {
+    let direction = if s.to > s.from {
+        "▲ more"
+    } else {
+        "▼ less"
+    };
+    let head = Line::from(format!(
+        "#{} {} {} → {} ({direction})",
+        s.id, s.group, s.from, s.to
+    ))
+    .bold();
+    let reason = wrap_words(&s.reason, width)
+        .into_iter()
+        .map(|l| Line::from(l).fg(Color::Gray));
+    ListItem::new(std::iter::once(head).chain(reason).collect::<Vec<_>>())
 }
 
 fn draw_suggestions(f: &mut Frame, app: &App, view: &View, area: Rect) {
-    let mut lines = Vec::new();
+    let block = panel("Suggestions", false);
     if view.suggestions.is_empty() {
-        lines.push(Line::from("No suggestions.").fg(MUTED));
-        lines.push(Line::from("Checked every 30s once a minute of load samples exists.").fg(MUTED));
-    }
-    for (i, s) in view.suggestions.iter().enumerate() {
-        let selected = i == app.suggestion;
-        let direction = if s.to > s.from {
-            "▲ more"
-        } else {
-            "▼ less"
-        };
-        let marker = if selected { "▶ " } else { "  " };
-        let head = format!(
-            "{marker}#{} {} {} → {} ({direction})",
-            s.id, s.group, s.from, s.to
-        );
-        let style = if selected {
-            Style::new().bold()
-        } else {
-            Style::new()
-        };
-        lines.push(Line::from(head).style(style));
-        lines.push(Line::from(format!("    {}", s.reason)).fg(MUTED));
-    }
-    if !view.suggestions.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from("[a] accept  [d] dismiss  [n] next").fg(ACCENT));
-    }
-    let widget = Paragraph::new(lines)
+        let empty = Paragraph::new(vec![
+            Line::from("No suggestions.").fg(MUTED),
+            Line::from("Checked every 30s once a minute of load samples exists.").fg(MUTED),
+        ])
         .wrap(Wrap { trim: false })
-        .block(panel("Suggestions", false));
-    f.render_widget(widget, area);
+        .block(block);
+        f.render_widget(empty, area);
+        return;
+    }
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [list_area, hint] =
+        Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(inner);
+    let text_width = usize::from(list_area.width.saturating_sub(2)).max(10);
+    let list = List::new(
+        view.suggestions
+            .iter()
+            .map(|s| suggestion_item(s, text_width)),
+    )
+    .highlight_symbol("▶ ")
+    .highlight_style(SELECTED);
+    f.render_stateful_widget(
+        list,
+        list_area,
+        &mut ListState::default().with_selected(Some(app.suggestion)),
+    );
+    let keys = Paragraph::new("[a] accept  [d] dismiss  [n] next").fg(ACCENT);
+    f.render_widget(keys, hint);
 }
 
 fn draw_footer(f: &mut Frame, area: Rect) {
@@ -744,7 +863,7 @@ fn draw_overlay(f: &mut Frame, app: &App, view: &View) {
     match &app.overlay {
         Overlay::None => {}
         Overlay::Help => draw_help(f),
-        Overlay::History => draw_history(f, view),
+        Overlay::History(scroll) => draw_history(f, view, *scroll),
         Overlay::Settings(selected) => draw_settings(f, view, *selected),
         Overlay::Input {
             title, buf, error, ..
@@ -768,28 +887,27 @@ fn draw_help(f: &mut Frame) {
         ("esc", "close any dialog"),
     ];
     let inner = modal(f, "Help", 66, u16_len(rows.len()) + 4);
-    let lines: Vec<Line> = rows
-        .iter()
-        .map(|(k, d)| {
-            Line::from(vec![
-                Span::styled(format!("{k:<14}"), Style::new().fg(ACCENT).bold()),
-                Span::raw(*d),
-            ])
-        })
-        .chain([
-            Line::from(""),
-            Line::from("Agents: every setting is also `tgk config set <key> <value>`.").fg(MUTED),
-        ])
-        .collect();
-    f.render_widget(Paragraph::new(lines), inner);
+    let [keys_area, note] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+    let table = Table::new(
+        rows.iter()
+            .map(|(k, d)| Row::new([Cell::from(*k).fg(ACCENT).bold(), Cell::from(*d)])),
+        [Constraint::Length(14), Constraint::Fill(1)],
+    );
+    f.render_widget(table, keys_area);
+    let agents = Paragraph::new("Agents: every setting is also `tgk config set <key> <value>`.")
+        .fg(MUTED)
+        .block(Block::new().padding(Padding::top(1)));
+    f.render_widget(agents, note);
 }
 
-fn draw_history(f: &mut Frame, view: &View) {
+fn draw_history(f: &mut Frame, view: &View, scroll: usize) {
     let screen = f.area();
+    let area_width = screen.width.saturating_sub(8);
     let inner = modal(
         f,
         "Change history",
-        screen.width.saturating_sub(8),
+        area_width,
         screen.height.saturating_sub(4),
     );
     if view.audit.is_empty() {
@@ -797,41 +915,54 @@ fn draw_history(f: &mut Frame, view: &View) {
         return;
     }
     let now = now_ms();
-    let lines: Vec<Line> = view
-        .audit
-        .iter()
-        .map(|a| {
-            Line::from(vec![
-                Span::styled(
-                    format!("{:>8} ago  ", fmt_elapsed(now.saturating_sub(a.ts_ms))),
-                    Style::new().fg(MUTED),
-                ),
-                Span::styled(a.key.clone(), Style::new().bold()),
-                Span::raw(format!("  {} → {}  ", a.old, a.new)),
-                Span::styled(a.actor.clone(), Style::new().fg(MUTED)),
-            ])
-        })
-        .collect();
-    f.render_widget(Paragraph::new(lines), inner);
+    let rows = view.audit.iter().map(|a| {
+        Row::new([
+            Cell::from(format!("{} ago", fmt_elapsed(now.saturating_sub(a.ts_ms)))).fg(MUTED),
+            Cell::from(a.key.clone()).bold(),
+            Cell::from(format!("{} → {}", a.old, a.new)),
+            Cell::from(a.actor.clone()).fg(MUTED),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(12),
+            Constraint::Length(32),
+            Constraint::Length(18),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(header(&["WHEN", "CHANGE", "VALUE", "BY"]))
+    .row_highlight_style(SELECTED);
+    f.render_stateful_widget(
+        table,
+        inner,
+        &mut TableState::default().with_selected(Some(scroll)),
+    );
+    let visible = usize::from(inner.height.saturating_sub(1));
+    draw_scrollbar(f, inner, view.audit.len(), visible, scroll);
 }
 
 fn draw_settings(f: &mut Frame, view: &View, selected: usize) {
-    let inner = modal(f, "Server settings", 60, u16_len(view.settings.len()) + 5);
-    let mut lines: Vec<Line> = view
+    let inner = modal(f, "Server settings", 60, u16_len(view.settings.len()) + 4);
+    let [list_area, hint] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+    let items = view
         .settings
         .iter()
-        .enumerate()
-        .map(|(i, (key, value))| {
-            if i == selected {
-                Line::from(format!("▶ {key:<26}{value}")).add_modifier(Modifier::REVERSED)
-            } else {
-                Line::from(format!("  {key:<26}{value}"))
-            }
-        })
-        .collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from("enter edit · esc close").fg(MUTED));
-    f.render_widget(Paragraph::new(lines), inner);
+        .map(|(key, value)| ListItem::new(format!("{key:<26}{value}")));
+    let list = List::new(items)
+        .highlight_symbol("▶ ")
+        .highlight_style(SELECTED);
+    f.render_stateful_widget(
+        list,
+        list_area,
+        &mut ListState::default().with_selected(Some(selected)),
+    );
+    let keys = Paragraph::new("enter edit · esc close")
+        .fg(MUTED)
+        .block(Block::new().padding(Padding::top(1)));
+    f.render_widget(keys, hint);
 }
 
 fn draw_input(f: &mut Frame, title: &str, buf: &str, error: Option<&str>) {
@@ -860,4 +991,35 @@ fn draw_confirm(f: &mut Frame, msg: &str) {
         Line::from("y confirm · n/esc cancel").fg(ACCENT),
     ];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_words;
+
+    #[test]
+    fn wraps_on_word_boundaries_within_width() {
+        let lines = wrap_words(
+            "system busy (CPU 90%, memory 39%); e2e uses the most CPU",
+            20,
+        );
+        assert_eq!(
+            lines,
+            [
+                "system busy (CPU",
+                "90%, memory 39%);",
+                "e2e uses the most",
+                "CPU"
+            ]
+        );
+        assert!(lines.iter().all(|l| l.chars().count() <= 20));
+    }
+
+    #[test]
+    fn keeps_overlong_words_whole() {
+        assert_eq!(
+            wrap_words("a supercalifragilistic b", 5),
+            ["a", "supercalifragilistic", "b"]
+        );
+    }
 }

@@ -73,22 +73,7 @@ That's it. Runs over the limit wait in line, and you see your position, how long
 
 ## The dashboard
 
-```text
-┌ Groups ─────────────────────────────────────────────────────────────────┐┌ System ──────────────────────┐
-│  GROUP          MAX    RUN  WAIT  LONG WAIT LONG RUN  CPU/RUN  RSS/RUN  ││CPU  ██████████████░░░░  71%  │
-│▶ e2e-chrome     2      2    2     41s       3m02s     180%     1.2G     ││MEM  ███████░░░░░░░░░░░  38%  │
-│  docker-int     1      1    0     -         58s       65%      640M     ││SWAP 0K                       │
-│  heavy          PAUSED 0    1     12s       -         -        -        ││10 cores · 32.0G RAM          │
-└─────────────────────────────────────────────────────────────────────────┘└──────────────────────────────┘
-┌ e2e-chrome entries ─────────────────────────────────────────────────────┐┌ Suggestions ─────────────────┐
-│  STATE   ID       PID     WAITED  RUNNING CPU   RSS    COMMAND          ││▶ #3 docker-int 1 → 2 (▲ more)│
-│▶ RUN     7QK2M9TA 48211   0ms     3m02s   190%  1.3G   make e2e         ││    runs waited while CPU 38% │
-│  RUN     X4VZ81CE 48302   12s     1m40s   170%  1.1G   make e2e         ││    and memory 31% headroom   │
-│  #1 WAIT B8N0QH2P 48517   41s     -       -     -      make e2e-smoke   ││                              │
-│  #2 WAIT JD3MX6WR 48602   9s      -       -     -      make e2e         ││[a] accept  [d] dismiss       │
-└─────────────────────────────────────────────────────────────────────────┘└──────────────────────────────┘
- ↑↓ select  tab pane  +/- max  r runtime  x kick  [ ] move  s settings  h history  ? help  q quit
-```
+<p align="center"><img alt="tgk server dashboard: groups with limits, running and waiting counts, the selected group's queue, live CPU and memory gauges with a five-minute chart, and suggestions" src="docs/img/dashboard.png" width="900"></p>
 
 | Key | Action |
 | --- | --- |
@@ -100,10 +85,10 @@ That's it. Runs over the limit wait in line, and you see your position, how long
 | `[` / `]` | Move a waiting entry up or down the queue |
 | `a` / `d` / `n` | Accept, dismiss, or go to the next suggestion |
 | `s` | Server settings |
-| `h` | Change history, including changes made from the CLI by agents |
+| `h` | Change history, including changes made from the CLI by agents (`↑` `↓` to scroll) |
 | `q` | Quit. Queues are kept, and CLIs reconnect when the server comes back |
 
-Run `tgk server --headless` (or start it without a TTY) for a plain log instead of the dashboard.
+Wide terminals (140+ columns) put system load and suggestions in a sidebar; narrower ones stack them underneath. Colors follow [`NO_COLOR`](https://no-color.org). Run `tgk server --headless` (or start it without a TTY) for a plain log instead of the dashboard.
 
 ## For agents and scripts
 
@@ -171,21 +156,10 @@ Durations accept `1500ms`, `30s`, `5m`, `1h` and `2d`; a bare number means secon
 
 ## How it works
 
-```mermaid
-sequenceDiagram
-    participant You as tgk --group e2e make e2e
-    participant S as tgk server
-    participant C as make e2e
-    You->>S: enqueue (unix socket)
-    S-->>You: position 2 · eta 1m12s
-    S-->>You: granted
-    You->>C: spawn (own process group, owns the terminal)
-    You->>S: started (child pid)
-    Note over S: samples CPU and memory of the process tree
-    C-->>You: exit code
-    You->>S: exited
-    You-->>You: exit with the same code
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/how-it-works-dark.svg">
+  <img alt="Sequence: your terminal enqueues with tgk server, waits for its position, is granted a slot, spawns your command, reports started and exited, then exits with your command's code" src="docs/img/how-it-works-light.svg" width="660">
+</picture>
 
 - **The CLI runs your command, not the server.** Your environment, working directory, terminal, stdin and exit code behave exactly as if you had run it yourself. Ctrl-C and Ctrl-Z work as usual.
 - **A slot belongs to a connection.** If the CLI dies in any way, even `kill -9`, the kernel closes its socket and the slot is freed at once. No heartbeats, no stale locks.
