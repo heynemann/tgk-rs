@@ -1,0 +1,51 @@
+[package]
+name = "tgk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Test gatekeeper: limit how many test runs of each group execute at once on your machine"
+repository = "https://github.com/heynemann/tgk-rs"
+homepage = "https://github.com/heynemann/tgk-rs"
+license = "MIT"
+readme = "README.md"
+keywords = ["testing", "concurrency", "queue", "cli", "tui"]
+categories = ["command-line-utilities", "development-tools::testing"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_in_result = "warn"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
+ratatui = "0.30.2"
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+signal-hook = "0.3"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+tokio = { version = "1.54.2", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
+ulid = "3.0.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

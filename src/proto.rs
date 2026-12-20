@@ -1,0 +1,164 @@
+use serde::{Deserialize, Serialize};
+
+pub const PROTO: u32 = 1;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Req {
+    Hello {
+        proto: u32,
+        pid: u32,
+        cwd: String,
+        cmdline: String,
+    },
+    Enqueue {
+        key: String,
+        group: String,
+        command: String,
+        cwd: String,
+    },
+    Reattach {
+        key: String,
+        group: String,
+        command: String,
+        cwd: String,
+        running: bool,
+        child_pid: Option<u32>,
+        enqueued_ms: u64,
+        started_ms: Option<u64>,
+    },
+    Started {
+        child_pid: u32,
+    },
+    Exited {
+        code: i32,
+    },
+    WaitTimeout,
+    Status {
+        group: Option<String>,
+    },
+    ConfigList,
+    ConfigGet {
+        key: String,
+    },
+    ConfigSet {
+        key: String,
+        value: String,
+    },
+    Kick {
+        id: String,
+    },
+    Move {
+        id: String,
+        to: usize,
+    },
+    Suggestions,
+    SuggestionAccept {
+        id: u64,
+    },
+    SuggestionDismiss {
+        id: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KickReason {
+    Kicked,
+    RuntimeTimeout,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Resp {
+    Welcome {
+        proto: u32,
+        retry_window_ms: u64,
+    },
+    Position {
+        id: String,
+        group: String,
+        position: usize,
+        running: usize,
+        max: u32,
+        eta_ms: Option<u64>,
+    },
+    Granted {
+        waited_ms: u64,
+    },
+    Kick {
+        reason: KickReason,
+        grace_ms: u64,
+    },
+    Error {
+        message: String,
+    },
+    Status {
+        groups: Vec<GroupStatus>,
+    },
+    Config {
+        items: Vec<ConfigItem>,
+    },
+    ConfigChanged {
+        key: String,
+        old: String,
+        new: String,
+    },
+    Done {
+        message: String,
+    },
+    Suggestions {
+        items: Vec<Suggestion>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct GroupStatus {
+    pub name: String,
+    pub max: u32,
+    pub max_runtime_ms: Option<u64>,
+    pub running: usize,
+    pub waiting: usize,
+    pub longest_wait_ms: Option<u64>,
+    pub longest_run_ms: Option<u64>,
+    pub avg_cpu: Option<f64>,
+    pub avg_rss: Option<u64>,
+    pub timeouts: u64,
+    pub p50_wait_ms: Option<u64>,
+    pub p95_wait_ms: Option<u64>,
+    pub p50_run_ms: Option<u64>,
+    pub p95_run_ms: Option<u64>,
+    pub entries: Vec<EntryStatus>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct EntryStatus {
+    pub id: String,
+    pub running: bool,
+    pub position: Option<usize>,
+    pub cli_pid: u32,
+    pub child_pid: Option<u32>,
+    pub cwd: String,
+    pub command: String,
+    pub waited_ms: u64,
+    pub run_ms: Option<u64>,
+    pub disconnected: bool,
+    pub cpu: Option<f64>,
+    pub rss: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ConfigItem {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Suggestion {
+    pub id: u64,
+    pub group: String,
+    pub from: u32,
+    pub to: u32,
+    pub reason: String,
+    pub created_ms: u64,
+}
