@@ -1230,7 +1230,73 @@ fn fmt_runtime(ms: Option<u64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::eta_list;
+    use super::{State, eta_list};
+    use crate::{
+        server::{
+            db::{Db, GroupRow, HistoryRow},
+            runstats::Concurrency,
+        },
+        util::now_ms,
+    };
+
+    /// Kinds the shadow advisor suggests over 2 h for a group whose 20 runs, each queued
+    /// for ten minutes at max 1, all ended about `age_ms` ago.
+    fn shadow_kinds_for_runs_aged(age_ms: u64) -> Vec<String> {
+        const MIN: u64 = 60_000;
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = now_ms();
+        db.upsert_group(&GroupRow {
+            name: "g".into(),
+            max: 1,
+            max_runtime_ms: None,
+            last_used_ms: now,
+        })
+        .unwrap();
+        for i in 0..20 {
+            let end = now - age_ms - i * MIN;
+            db.insert_history(&HistoryRow {
+                id: &i.to_string(),
+                group: "g",
+                command: "make",
+                cwd: "/repo",
+                enqueued_ms: end - 11 * MIN,
+                started_ms: Some(end - MIN),
+                ended_ms: end,
+                exit_code: Some(0),
+                outcome: "ok",
+                avg_cpu: None,
+                max_rss: Some(2 * GIB),
+                job_key: "k",
+                limit_at_start: Some(1),
+                conc: Some(Concurrency {
+                    grp: 1.0,
+                    all: 1.0,
+                    grp_waiting: 1.0,
+                }),
+                cpu_ms: None,
+                sys_mem_peak: Some(12 * GIB),
+                stalls: None,
+                mem_level_max: None,
+            })
+            .unwrap();
+        }
+        let mut st = State::load(db, false);
+        st.total_mem = 47 * GIB;
+        for hour in 0..=2 {
+            st.shadow_tick(now + hour * 60 * MIN);
+        }
+        let log = st.shadow_log(10).unwrap();
+        log.into_iter().map(|e| e.kind).collect()
+    }
+
+    #[test]
+    fn shadow_advisor_only_looks_back_seven_days() {
+        const DAY: u64 = 86_400_000;
+        assert_eq!(shadow_kinds_for_runs_aged(6 * DAY), ["trial"]);
+        assert_eq!(shadow_kinds_for_runs_aged(7 * DAY + 60_000), [""; 0]);
+    }
 
     #[test]
     fn eta_uses_idle_slot_then_running_finish_then_next_cycle() {

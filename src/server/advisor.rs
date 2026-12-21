@@ -996,6 +996,79 @@ mod tests {
         );
     }
 
+    /// Ten one-minute runs alone and ten in pairs, the first `failed` of each failing.
+    fn with_failures(alone: usize, paired: usize) -> Vec<Run> {
+        let mut runs = Vec::new();
+        for (conc, failed) in [(1.0, alone), (2.0, paired)] {
+            for (i, end) in (0..10).map(|i| (i, NOW - i as u64 * HOUR_MS)) {
+                let mut r = run(2, conc, end, 60_000, 0);
+                if i < failed {
+                    r.outcome = "failed".into();
+                }
+                runs.push(r);
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn failures_that_rise_with_concurrency_get_a_decrease() {
+        let v = verdict(2, &with_failures(0, 8), &[]);
+        assert_eq!(proposed(&v), (Kind::Decrease, 2, 1, false));
+        let Verdict::Propose(p) = v else {
+            unreachable!("proposed() checked it")
+        };
+        assert_eq!(p.evidence.failure_share, Some([0.0, 0.8]));
+    }
+
+    #[test]
+    fn failures_unrelated_to_concurrency_do_not_get_a_decrease() {
+        // Broken either way, and a rise too small for ten runs to tell from noise.
+        for (alone, paired) in [(8, 8), (1, 3)] {
+            assert_eq!(
+                verdict(2, &with_failures(alone, paired), &[]),
+                Verdict::Hold("limit does not bind"),
+                "{alone}/10 alone, {paired}/10 paired"
+            );
+        }
+    }
+
+    /// Runs three times slower in pairs than alone, with `others(paired, i)` runs of
+    /// other groups alongside the `i`-th run.
+    fn slower_in_pairs(others: impl Fn(bool, u32) -> f64) -> Vec<Run> {
+        let mut runs = Vec::new();
+        for (conc, run_ms) in [(1.0, 100_000), (2.0, 300_000)] {
+            for i in 0..10 {
+                let mut r = run(2, conc, NOW - u64::from(i) * HOUR_MS, run_ms, 0);
+                r.all_conc = Some(conc + others(conc > 1.5, i));
+                runs.push(r);
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn slowdown_explained_by_other_groups_is_a_note_not_a_decrease() {
+        // Other groups' load is there exactly when the runs are slow.
+        let runs = slower_in_pairs(|paired, _| if paired { 0.5 } else { 0.0 });
+        let v = verdict(2, &runs, &[]);
+        assert_eq!(proposed(&v), (Kind::Note, 2, 2, false));
+        let Verdict::Propose(p) = v else {
+            unreachable!("proposed() checked it")
+        };
+        assert_eq!(p.rule, "slowed by other groups' load, not this group's");
+    }
+
+    #[test]
+    fn unrelated_load_from_other_groups_does_not_excuse_a_slowdown() {
+        // Other groups come and go regardless of how fast the runs are.
+        let runs = slower_in_pairs(|_, i| f64::from(i % 2));
+        assert_eq!(
+            proposed(&verdict(2, &runs, &[])),
+            (Kind::Decrease, 2, 1, false)
+        );
+    }
+
     #[test]
     fn memory_pressure_at_the_limit_decreases_even_while_settling() {
         let mut runs = queued(2, 20);
