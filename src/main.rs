@@ -95,8 +95,18 @@ enum ConfigCmd {
 #[derive(Subcommand)]
 enum SuggestionCmd {
     List,
-    Accept { id: u64 },
-    Dismiss { id: u64 },
+    Accept {
+        id: u64,
+    },
+    Dismiss {
+        id: u64,
+    },
+    /// Show what the history-based advisor would have suggested (not applied)
+    Shadow {
+        /// How many recent events to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 fn main() {
@@ -125,6 +135,7 @@ fn main() {
                     None | Some(SuggestionCmd::List) => Req::Suggestions,
                     Some(SuggestionCmd::Accept { id }) => Req::SuggestionAccept { id },
                     Some(SuggestionCmd::Dismiss { id }) => Req::SuggestionDismiss { id },
+                    Some(SuggestionCmd::Shadow { limit }) => Req::ShadowLog { limit },
                 },
                 json,
             ),

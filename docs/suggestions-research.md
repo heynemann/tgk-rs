@@ -343,13 +343,30 @@ Tune them from shadow-mode logs (§6).
 Each phase is shippable on its own and is covered by a deterministic replay test over
 recorded history (the harness behind §1.2/§1.4, ported to a Rust test fixture).
 
-1. **Data.** Add the §5.2 columns, backfill concurrency and `job_key` from existing
-   rows, read PSI / macOS pressure on the 2 s tick, and record per-run deltas. Swap
-   the all-process refresh for root-only cumulative counters, which also cuts
-   sampling cost (Appendix A §5).
-2. **Shadow mode.** Run the new evaluator alongside the old one and log would-be
-   suggestions with evidence to the server log/audit, without showing them. This is
-   RFC 7196's "calculate but do not damp". Compare acceptance-worthiness on real use.
+1. **Data.** *Done.* Add the §5.2 columns, backfill concurrency and `job_key` from
+   existing rows, read PSI / macOS pressure on the 2 s tick, and record per-run
+   deltas. Instead of root-only cumulative counters on the 2 s tick, the CLI reports
+   the child's CPU time from `wait4` rusage at exit, which includes every reaped
+   descendant however short-lived; the all-process refresh stays for the live display.
+2. **Shadow mode.** *Done* (`src/server/advisor.rs`). Run the new evaluator alongside
+   the old one and log would-be suggestions with evidence, without showing them. This
+   is RFC 7196's "calculate but do not damp". Events go to the server log and the
+   `shadow` table; `tgk suggestions shadow` lists them. Differences from §5.3–§5.4,
+   all because nothing in shadow mode is accepted or dismissed:
+   - *Memory envelope:* one more run fits if P90 of the system memory peak
+     (`sys_mem_peak`) of runs at the limit plus `req` stays under 0.85 × RAM. The
+     measured system peak already contains the baseline, Docker, the IDE and other
+     groups, so it replaces `0.67 × RAM − baseline − P90(other tgk memory)`.
+   - *Dismiss memory* is driven by expiry: an ignored suggestion that expires backs
+     its direction off 1 d → 3 d → 7 d unless the evidence doubles or `max` changes.
+   - *Direction lock* is the settle rule (≥ 10 runs at a new `max`, capped at 7 d);
+     post-change verification and revert verdicts wait for phase 4.
+   - Evaluation state (sustained candidates, backoff) lives in memory, so a server
+     restart restarts the 2 h sustain clock; settle and flap damping read the audit
+     log and survive restarts.
+   - Replayed over the §1 history (with `sys_mem_peak` reconstructed as 10 GiB plus
+     overlapping runs' peaks), it makes no limit changes and one note:
+     docker-integration queues but one more run would not fit in memory.
 3. **Cut over.** Replace `evaluate_suggestions`, `propose_*` and the cooldown map
    with the §5.3 rules and §5.4 state (persisted in SQLite so a restart doesn't
    forget dismissals). Remove the old thresholds and constants.

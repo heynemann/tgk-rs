@@ -3,10 +3,11 @@ use std::{collections::HashMap, path::Path};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
+    advisor::{Event, MaxChange, Run},
     pressure::Stalls,
     runstats::{Concurrency, Span, concurrency, job_key},
 };
-use crate::proto::AuditEntry;
+use crate::proto::{AuditEntry, ShadowEvent};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -48,6 +49,17 @@ CREATE TABLE IF NOT EXISTS history (
 );
 CREATE INDEX IF NOT EXISTS history_grp_ended ON history (grp, ended_ms);
 CREATE INDEX IF NOT EXISTS history_ended ON history (ended_ms);
+CREATE TABLE IF NOT EXISTS shadow (
+    ts_ms INTEGER NOT NULL,
+    grp TEXT NOT NULL,
+    event TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    from_max INTEGER NOT NULL,
+    to_max INTEGER NOT NULL,
+    rule TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    evidence TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     ts_ms INTEGER NOT NULL,
     actor TEXT NOT NULL,
@@ -135,9 +147,9 @@ impl SpanRow {
     }
 }
 
-/// Audited `(ts, old, new)` changes of each group's `max`, oldest first.
+/// Audited changes of each group's `max`, plus today's values.
 struct LimitHistory {
-    changes: HashMap<String, Vec<(u64, String, String)>>,
+    changes: HashMap<String, Vec<MaxChange>>,
     current: HashMap<String, u32>,
 }
 
@@ -148,12 +160,10 @@ impl LimitHistory {
         let Some(changes) = self.changes.get(group) else {
             return self.current.get(group).copied();
         };
-        let i = changes.partition_point(|c| c.0 <= t);
-        let value = match i {
-            0 => &changes.first()?.1,
-            _ => &changes[i - 1].2,
-        };
-        value.parse().ok()
+        match changes.partition_point(|c| c.ts <= t) {
+            0 => changes.first()?.old,
+            i => changes[i - 1].new,
+        }
     }
 }
 
@@ -276,11 +286,25 @@ impl Db {
 
     /// Each group's `max` over time, from the audit log plus the current value.
     fn limit_history(&self) -> rusqlite::Result<LimitHistory> {
-        let mut changes: HashMap<String, Vec<(u64, String, String)>> = HashMap::new();
-        let mut st = self
-            .0
-            .prepare("SELECT ts_ms, key, old, new FROM audit ORDER BY ts_ms")?;
-        let mut rows = st.query([])?;
+        let current = self
+            .groups()?
+            .into_iter()
+            .map(|g| (g.name, g.max))
+            .collect();
+        Ok(LimitHistory {
+            changes: self.max_changes(0)?,
+            current,
+        })
+    }
+
+    /// Audited changes of each group's `max` since `since_ms`, oldest first.
+    pub fn max_changes(&self, since_ms: u64) -> rusqlite::Result<HashMap<String, Vec<MaxChange>>> {
+        let mut changes: HashMap<String, Vec<MaxChange>> = HashMap::new();
+        let mut st = self.0.prepare_cached(
+            "SELECT ts_ms, key, old, new FROM audit
+             WHERE ts_ms >= ?1 AND key LIKE 'group.%.max' ORDER BY ts_ms",
+        )?;
+        let mut rows = st.query([since_ms])?;
         while let Some(r) = rows.next()? {
             let key: String = r.get(1)?;
             let Some(group) = key
@@ -289,17 +313,92 @@ impl Db {
             else {
                 continue;
             };
+            let (old, new): (String, String) = (r.get(2)?, r.get(3)?);
             changes
                 .entry(group.to_string())
                 .or_default()
-                .push((r.get(0)?, r.get(2)?, r.get(3)?));
+                .push(MaxChange {
+                    ts: r.get(0)?,
+                    old: old.parse().ok(),
+                    new: new.parse().ok(),
+                });
         }
-        let current = self
-            .groups()?
-            .into_iter()
-            .map(|g| (g.name, g.max))
-            .collect();
-        Ok(LimitHistory { changes, current })
+        Ok(changes)
+    }
+
+    /// Finished runs of every group that ended at or after `since_ms`.
+    pub fn advisor_runs(&self, since_ms: u64) -> rusqlite::Result<Vec<Run>> {
+        let mut st = self.0.prepare_cached(
+            "SELECT grp, job_key, outcome, enqueued_ms, started_ms, ended_ms, limit_at_start,
+                    grp_conc, all_conc, grp_waiting, max_rss, sys_mem_peak, psi_mem_full,
+                    mem_level_max, oom_kills
+             FROM history WHERE ended_ms >= ?1",
+        )?;
+        st.query_map([since_ms], |r| {
+            Ok(Run {
+                group: r.get(0)?,
+                job_key: r.get(1)?,
+                outcome: r.get(2)?,
+                enq: r.get(3)?,
+                start: r.get(4)?,
+                end: r.get(5)?,
+                limit: r.get(6)?,
+                grp_conc: r.get(7)?,
+                all_conc: r.get(8)?,
+                grp_waiting: r.get(9)?,
+                max_rss: r.get(10)?,
+                sys_mem_peak: r.get(11)?,
+                psi_mem_full: r.get(12)?,
+                mem_level_max: r.get(13)?,
+                oom_kills: r.get(14)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn insert_shadow(&self, ts_ms: u64, e: &Event, summary: &str) -> rusqlite::Result<()> {
+        let p = &e.proposal;
+        let evidence = serde_json::to_string(&p.evidence).unwrap_or_default();
+        self.0
+            .execute(
+                "INSERT INTO shadow
+                 (ts_ms, grp, event, kind, from_max, to_max, rule, summary, evidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    ts_ms,
+                    e.group,
+                    e.transition,
+                    p.kind.as_str(),
+                    p.from,
+                    p.to,
+                    p.rule,
+                    summary,
+                    evidence
+                ],
+            )
+            .map(drop)
+    }
+
+    pub fn recent_shadow(&self, limit: usize) -> rusqlite::Result<Vec<ShadowEvent>> {
+        let mut st = self.0.prepare(
+            "SELECT ts_ms, grp, event, kind, from_max, to_max, rule, summary, evidence
+             FROM shadow ORDER BY ts_ms DESC, rowid DESC LIMIT ?1",
+        )?;
+        st.query_map([limit], |r| {
+            let evidence: String = r.get(8)?;
+            Ok(ShadowEvent {
+                ts_ms: r.get(0)?,
+                group: r.get(1)?,
+                event: r.get(2)?,
+                kind: r.get(3)?,
+                from: r.get(4)?,
+                to: r.get(5)?,
+                rule: r.get(6)?,
+                summary: r.get(7)?,
+                evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+            })
+        })?
+        .collect()
     }
 
     /// Runs overlapping `[from, to)` while queued or running.
@@ -541,6 +640,8 @@ impl Db {
         self.0
             .execute("DELETE FROM history WHERE ended_ms < ?1", [before_ms])?;
         self.0
+            .execute("DELETE FROM shadow WHERE ts_ms < ?1", [before_ms])?;
+        self.0
             .execute("DELETE FROM audit WHERE ts_ms < ?1", [before_ms])
             .map(drop)
     }
@@ -550,16 +651,66 @@ impl Db {
 mod tests {
     use std::collections::HashMap;
 
-    use super::LimitHistory;
+    use super::{Db, LimitHistory, MaxChange};
+    use crate::server::advisor::{Event, Evidence, Kind, Proposal};
+
+    #[test]
+    fn shadow_log_reads_back_newest_first_with_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let event = |transition, to| Event {
+            group: "g".into(),
+            transition,
+            proposal: Proposal {
+                kind: Kind::Trial,
+                from: 1,
+                to,
+                rule: "runs queue",
+                urgent: false,
+                evidence: Evidence {
+                    runs: 20,
+                    wait_min_per_day: Some(42.5),
+                    ..Evidence::default()
+                },
+            },
+        };
+        db.insert_shadow(100, &event("suggest", 2), "first")
+            .unwrap();
+        db.insert_shadow(200, &event("expire", 2), "second")
+            .unwrap();
+        let log = db.recent_shadow(10).unwrap();
+        let got: Vec<_> = log
+            .iter()
+            .map(|e| {
+                (
+                    e.ts_ms,
+                    e.event.as_str(),
+                    e.kind.as_str(),
+                    e.to,
+                    e.summary.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (200, "expire", "trial", 2, "second"),
+                (100, "suggest", "trial", 2, "first")
+            ]
+        );
+        assert_eq!(log[0].evidence["wait_min_per_day"], 42.5);
+        assert_eq!(db.recent_shadow(1).unwrap().len(), 1);
+    }
 
     #[test]
     fn limit_at_start_reads_audit_around_the_run() {
-        let change = |ts, old: &str, new: &str| (ts, old.to_string(), new.to_string());
+        let change = |ts, old, new| MaxChange {
+            ts,
+            old: Some(old),
+            new: Some(new),
+        };
         let h = LimitHistory {
-            changes: HashMap::from([(
-                "g".to_string(),
-                vec![change(100, "1", "3"), change(200, "3", "2")],
-            )]),
+            changes: HashMap::from([("g".to_string(), vec![change(100, 1, 3), change(200, 3, 2)])]),
             current: HashMap::from([("g".to_string(), 2), ("quiet".to_string(), 4)]),
         };
         assert_eq!(

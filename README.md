@@ -218,6 +218,7 @@ tgk suggestions
 | Remove a waiting run or stop a running one | `tgk kick <entry-id>` |
 | Apply a suggested limit | `tgk suggestions accept <id>` |
 | Dismiss a suggestion | `tgk suggestions dismiss <id>` |
+| See what the history-based advisor would suggest (shadow mode, not applied) | `tgk suggestions shadow` |
 
 Press `h` in the dashboard to see changes made there or from the CLI, including the process ID, command line and working directory. See the [admin reference](skills/tgk/references/admin.md) for JSON fields and examples.
 

@@ -63,6 +63,9 @@ pub enum Req {
     SuggestionDismiss {
         id: u64,
     },
+    ShadowLog {
+        limit: usize,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +116,9 @@ pub enum Resp {
     },
     Suggestions {
         items: Vec<Suggestion>,
+    },
+    ShadowLog {
+        items: Vec<ShadowEvent>,
     },
     Dashboard(Box<Dashboard>),
 }
@@ -195,4 +201,20 @@ pub struct Suggestion {
     pub to: u32,
     pub reason: String,
     pub created_ms: u64,
+}
+
+/// What the shadow advisor would have suggested, newest first.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ShadowEvent {
+    pub ts_ms: u64,
+    pub group: String,
+    /// `suggest`, `expire` or `obsolete`.
+    pub event: String,
+    /// `increase`, `trial`, `decrease` or `note`.
+    pub kind: String,
+    pub from: u32,
+    pub to: u32,
+    pub rule: String,
+    pub summary: String,
+    pub evidence: serde_json::Value,
 }

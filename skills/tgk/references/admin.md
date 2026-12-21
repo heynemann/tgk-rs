@@ -59,3 +59,11 @@ tgk suggestions --json            # {"items": [{"id", "group", "from", "to", "re
 tgk suggestions accept <id> --json
 tgk suggestions dismiss <id> --json
 ```
+
+A second, history-based advisor runs in shadow mode: it decides from finished runs over the last 7 days (queueing, whether one more run fits in memory, slowdown per extra run, memory stalls) and only records what it would suggest. Nothing it reports can be accepted.
+
+```sh
+tgk suggestions shadow --limit 20 --json
+# {"items": [{"ts_ms", "group", "event": "suggest|expire|obsolete",
+#             "kind": "increase|trial|decrease|note", "from", "to", "rule", "summary", "evidence": {...}}]}
+```

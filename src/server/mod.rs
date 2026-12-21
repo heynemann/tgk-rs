@@ -1,3 +1,4 @@
+mod advisor;
 mod db;
 mod pressure;
 mod runstats;
@@ -170,6 +171,7 @@ async fn housekeeping(st: Shared) {
         if n.is_multiple_of(30) {
             s.refresh_hist(now);
             s.evaluate_suggestions(now);
+            s.shadow_tick(now);
         }
         if n.is_multiple_of(3600) {
             s.prune(now);
@@ -372,6 +374,10 @@ fn dispatch(
             Err(e) => err(e),
         },
         Req::SuggestionDismiss { id } => Some(done(s.dismiss_suggestion(id))),
+        Req::ShadowLog { limit } => match s.shadow_log(limit) {
+            Ok(items) => Some(Resp::ShadowLog { items }),
+            Err(e) => err(e),
+        },
     }
 }
 

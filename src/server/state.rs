@@ -6,6 +6,7 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
+    advisor::{self, GroupInput, LiveGroup, LivePressure, Run, Shadow},
     db::{Db, EntryRow, GroupRow, HistStats, HistoryRow},
     pressure::{Pressure, Stalls},
     runstats::{Concurrency, Span, concurrency, job_key},
@@ -13,7 +14,7 @@ use super::{
 use crate::{
     proto::{
         AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, KickReason, LoadSample, Resp,
-        Suggestion,
+        ShadowEvent, Suggestion,
     },
     util::{count_f64, fmt_duration, now_ms, parse_duration, percent, valid_group},
 };
@@ -181,6 +182,7 @@ pub struct State {
     pub suggestions: Vec<Suggestion>,
     next_suggestion: u64,
     last_suggestion: HashMap<String, u64>,
+    shadow: Shadow,
     pub sys: VecDeque<SysSample>,
     pub ncpu: usize,
     pub total_mem: u64,
@@ -271,6 +273,7 @@ impl State {
             suggestions: Vec::new(),
             next_suggestion: 1,
             last_suggestion: HashMap::new(),
+            shadow: Shadow::default(),
             sys: VecDeque::new(),
             ncpu: 1,
             total_mem: 0,
@@ -516,6 +519,7 @@ impl State {
         };
         db_ok(self.headless, self.db.insert_history(&row));
         db_ok(self.headless, self.db.delete_entry(id));
+        self.shadow.on_finish(&e.group);
         let exit = code.map(|c| format!(" (exit {c})")).unwrap_or_default();
         self.log(&format!("{}: {id} {outcome}{exit}", e.group));
         self.schedule();
@@ -1055,6 +1059,84 @@ impl State {
                 (name.clone(), g.max, g.max + 1, reason)
             })
             .collect()
+    }
+
+    /// Runs the shadow advisor: the live safety path every call, and the run-history
+    /// rules for groups that are due. Logs what it would suggest; changes nothing.
+    pub fn shadow_tick(&mut self, now: u64) {
+        if self.total_mem == 0 {
+            return;
+        }
+        let live: Vec<LiveGroup> = self
+            .groups
+            .iter()
+            .map(|(name, g)| {
+                let running = self
+                    .entries
+                    .values()
+                    .filter(|e| e.running && &e.group == name);
+                LiveGroup {
+                    name,
+                    max: g.max,
+                    running: running.clone().count(),
+                    running_rss: running.filter_map(|e| e.rss).sum(),
+                }
+            })
+            .collect();
+        let mut events = self.shadow.live(self.live_pressure(now), &live, now);
+        drop(live);
+        let due: Vec<(&String, u32)> = self
+            .groups
+            .iter()
+            .filter(|(name, _)| self.shadow.due(name, now))
+            .map(|(name, g)| (name, g.max))
+            .collect();
+        if !due.is_empty() {
+            let since = now.saturating_sub(advisor::LOOKBACK_MS);
+            let runs = db_ok(self.headless, self.db.advisor_runs(since)).unwrap_or_default();
+            let changes = db_ok(self.headless, self.db.max_changes(since)).unwrap_or_default();
+            let mut by_group: HashMap<&str, Vec<&Run>> = HashMap::new();
+            for r in &runs {
+                by_group.entry(&r.group).or_default().push(r);
+            }
+            let inputs: Vec<GroupInput> = due
+                .into_iter()
+                .map(|(name, max)| GroupInput {
+                    name,
+                    max,
+                    runs: by_group.remove(name.as_str()).unwrap_or_default(),
+                    changes: changes.get(name).map_or(&[], Vec::as_slice),
+                })
+                .collect();
+            events.extend(self.shadow.evaluate(&inputs, self.total_mem, now));
+        }
+        for e in events {
+            let summary = e.proposal.summary(&e.group);
+            self.log(&format!("shadow {}: {summary}", e.transition));
+            db_ok(self.headless, self.db.insert_shadow(now, &e, &summary));
+        }
+    }
+
+    fn live_pressure(&self, now: u64) -> LivePressure {
+        let Some(last) = self.sys.back() else {
+            return LivePressure::default();
+        };
+        let first = self
+            .sys
+            .iter()
+            .find(|s| now.saturating_sub(s.ts) <= advisor::LIVE_WINDOW_MS)
+            .unwrap_or(last);
+        LivePressure {
+            mem_full_pct: last
+                .pressure
+                .since(&first.pressure, last.ts.saturating_sub(first.ts))
+                .mem_full,
+            mem_level: last.pressure.mem_level,
+        }
+    }
+
+    pub fn shadow_log(&self, limit: usize) -> Result<Vec<ShadowEvent>, String> {
+        self.db.recent_shadow(limit).map_err(|e| e.to_string())
     }
 
     pub fn dashboard(&self) -> Dashboard {

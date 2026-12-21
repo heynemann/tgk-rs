@@ -2,7 +2,7 @@ use crate::{
     conn::{Conn, no_server_message},
     proto::{GroupStatus, Req, Resp},
     run::EXIT_TGK,
-    util::{fmt_bytes, fmt_duration, fmt_elapsed},
+    util::{fmt_bytes, fmt_duration, fmt_elapsed, now_ms},
 };
 
 pub fn request(req: &Req, json: bool) -> i32 {
@@ -46,6 +46,14 @@ pub fn request(req: &Req, json: bool) -> i32 {
                     "#{} {}: max {} → {} ({})",
                     s.id, s.group, s.from, s.to, s.reason
                 );
+            }
+        }
+        Resp::ShadowLog { items } if items.is_empty() => println!("no shadow suggestions yet"),
+        Resp::ShadowLog { items } => {
+            let now = now_ms();
+            for e in items {
+                let ago = fmt_elapsed(now.saturating_sub(e.ts_ms));
+                println!("{ago:>8} ago  {:<8} {}", e.event, e.summary);
             }
         }
         other => println!("{other:?}"),
