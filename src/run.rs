@@ -190,21 +190,38 @@ struct Reconnect {
 enum Wait {
     Running,
     Stopped,
-    Exited(i32),
+    /// Exit code and the CPU time of the child plus the descendants it reaped.
+    Exited(i32, Option<u64>),
 }
 
 fn poll_child(pid: libc::pid_t) -> Wait {
     let mut status = 0;
-    // SAFETY: `status` is a valid, writable c_int.
-    let r = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG | libc::WUNTRACED) };
+    // SAFETY: all-zero bytes are a valid `rusage` (plain integers and timevals).
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `status` and `usage` are valid, writable and correctly typed.
+    let r = unsafe {
+        libc::wait4(
+            pid,
+            &raw mut status,
+            libc::WNOHANG | libc::WUNTRACED,
+            &raw mut usage,
+        )
+    };
+    let cpu_ms = || Some(timeval_ms(usage.ru_utime)? + timeval_ms(usage.ru_stime)?);
     match r {
         0 => Wait::Running,
-        r if r < 0 => Wait::Exited(EXIT_TGK),
-        _ if libc::WIFEXITED(status) => Wait::Exited(libc::WEXITSTATUS(status)),
-        _ if libc::WIFSIGNALED(status) => Wait::Exited(128 + libc::WTERMSIG(status)),
+        r if r < 0 => Wait::Exited(EXIT_TGK, None),
+        _ if libc::WIFEXITED(status) => Wait::Exited(libc::WEXITSTATUS(status), cpu_ms()),
+        _ if libc::WIFSIGNALED(status) => Wait::Exited(128 + libc::WTERMSIG(status), cpu_ms()),
         _ if libc::WIFSTOPPED(status) => Wait::Stopped,
         _ => Wait::Running,
     }
+}
+
+fn timeval_ms(t: libc::timeval) -> Option<u64> {
+    let secs = u64::try_from(t.tv_sec).ok()?;
+    let micros = u64::try_from(t.tv_usec).ok()?;
+    Some(secs * 1000 + micros / 1000)
 }
 
 fn own_pgrp() -> libc::pid_t {
@@ -395,13 +412,13 @@ impl Runner {
             return Step::Continue(());
         };
         match poll_child(c.pgroup) {
-            Wait::Exited(code) => {
+            Wait::Exited(code, cpu_ms) => {
                 if self.tty {
                     give_tty(own_pgrp());
                 }
                 let run_ms = millis(c.started.elapsed());
                 let kicked = c.kicked;
-                self.send(&Req::Exited { code });
+                self.send(&Req::Exited { code, cpu_ms });
                 self.out
                     .event("exited", json!({"code": code, "run_ms": run_ms}));
                 return Step::Break(match kicked {
@@ -527,6 +544,7 @@ impl Runner {
                     .fail(&format!("cannot run `{}`: {e}", self.opts.command[0]));
                 self.send(&Req::Exited {
                     code: EXIT_NOT_FOUND,
+                    cpu_ms: None,
                 });
                 Step::Break(EXIT_NOT_FOUND)
             }

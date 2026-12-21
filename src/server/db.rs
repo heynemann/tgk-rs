@@ -1,7 +1,11 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::{
+    pressure::Stalls,
+    runstats::{Concurrency, Span, concurrency, job_key},
+};
 use crate::proto::AuditEntry;
 
 const SCHEMA: &str = "
@@ -43,6 +47,7 @@ CREATE TABLE IF NOT EXISTS history (
     max_rss INTEGER
 );
 CREATE INDEX IF NOT EXISTS history_grp_ended ON history (grp, ended_ms);
+CREATE INDEX IF NOT EXISTS history_ended ON history (ended_ms);
 CREATE TABLE IF NOT EXISTS audit (
     ts_ms INTEGER NOT NULL,
     actor TEXT NOT NULL,
@@ -51,6 +56,23 @@ CREATE TABLE IF NOT EXISTS audit (
     new TEXT NOT NULL
 );
 ";
+
+/// Per-run columns added after the first release; `migrate` adds any that are missing.
+const HISTORY_COLUMNS: [(&str, &str); 13] = [
+    ("job_key", "TEXT"),
+    ("limit_at_start", "INTEGER"),
+    ("grp_conc", "REAL"),
+    ("all_conc", "REAL"),
+    ("grp_waiting", "REAL"),
+    ("cpu_ms", "INTEGER"),
+    ("sys_mem_peak", "INTEGER"),
+    ("psi_cpu_some", "REAL"),
+    ("psi_mem_some", "REAL"),
+    ("psi_mem_full", "REAL"),
+    ("psi_io_full", "REAL"),
+    ("oom_kills", "INTEGER"),
+    ("mem_level_max", "INTEGER"),
+];
 
 pub struct Db(Connection);
 
@@ -86,6 +108,53 @@ pub struct HistoryRow<'a> {
     pub outcome: &'a str,
     pub avg_cpu: Option<f64>,
     pub max_rss: Option<u64>,
+    pub job_key: &'a str,
+    pub limit_at_start: Option<u32>,
+    pub conc: Option<Concurrency>,
+    pub cpu_ms: Option<u64>,
+    pub sys_mem_peak: Option<u64>,
+    pub stalls: Option<Stalls>,
+    pub mem_level_max: Option<u8>,
+}
+
+pub struct SpanRow {
+    pub group: String,
+    pub enq: u64,
+    pub start: Option<u64>,
+    pub end: u64,
+}
+
+impl SpanRow {
+    pub fn span(&self) -> Span<'_> {
+        Span {
+            group: &self.group,
+            enq: self.enq,
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
+/// Audited `(ts, old, new)` changes of each group's `max`, oldest first.
+struct LimitHistory {
+    changes: HashMap<String, Vec<(u64, String, String)>>,
+    current: HashMap<String, u32>,
+}
+
+impl LimitHistory {
+    /// The group's `max` at `t`: the last change before it, else the value the first
+    /// later change replaced, else today's value.
+    fn at(&self, group: &str, t: u64) -> Option<u32> {
+        let Some(changes) = self.changes.get(group) else {
+            return self.current.get(group).copied();
+        };
+        let i = changes.partition_point(|c| c.0 <= t);
+        let value = match i {
+            0 => &changes.first()?.1,
+            _ => &changes[i - 1].2,
+        };
+        value.parse().ok()
+    }
 }
 
 #[derive(Default, Clone)]
@@ -107,7 +176,147 @@ impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let c = Connection::open(path)?;
         c.execute_batch(SCHEMA)?;
-        Ok(Db(c))
+        let db = Db(c);
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> rusqlite::Result<()> {
+        let have: Vec<String> = self
+            .0
+            .prepare("SELECT name FROM pragma_table_info('history')")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (name, ty) in HISTORY_COLUMNS {
+            if !have.iter().any(|h| h == name) {
+                self.0
+                    .execute_batch(&format!("ALTER TABLE history ADD COLUMN {name} {ty}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills `job_key`, `limit_at_start` and the concurrency columns for rows written
+    /// before they existed. Rows without a `job_key` mark the work left; returns how many
+    /// rows it updated.
+    pub fn backfill(&self) -> rusqlite::Result<usize> {
+        struct Row {
+            rowid: i64,
+            span: SpanRow,
+            command: String,
+            cwd: String,
+            pending: bool,
+        }
+        let rows: Vec<Row> = self
+            .0
+            .prepare(
+                "SELECT rowid, grp, enqueued_ms, started_ms, ended_ms, command, cwd,
+                        job_key IS NULL
+                 FROM history ORDER BY enqueued_ms",
+            )?
+            .query_map([], |r| {
+                Ok(Row {
+                    rowid: r.get(0)?,
+                    span: SpanRow {
+                        group: r.get(1)?,
+                        enq: r.get(2)?,
+                        start: r.get(3)?,
+                        end: r.get(4)?,
+                    },
+                    command: r.get(5)?,
+                    cwd: r.get(6)?,
+                    pending: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if !rows.iter().any(|r| r.pending) {
+            return Ok(0);
+        }
+        let limits = self.limit_history()?;
+        let longest = rows
+            .iter()
+            .map(|r| r.span.end.saturating_sub(r.span.enq))
+            .max()
+            .unwrap_or(0);
+        let tx = self.0.unchecked_transaction()?;
+        let mut update = tx.prepare(
+            "UPDATE history SET job_key = ?2, limit_at_start = ?3,
+                    grp_conc = ?4, all_conc = ?5, grp_waiting = ?6
+             WHERE rowid = ?1",
+        )?;
+        let mut updated = 0;
+        for r in rows.iter().filter(|r| r.pending) {
+            let s = &r.span;
+            let conc = s.start.and_then(|start| {
+                // A span overlapping [start, end) began after start - longest.
+                let from = rows.partition_point(|o| o.span.enq < start.saturating_sub(longest));
+                let to = rows.partition_point(|o| o.span.enq < s.end);
+                concurrency(
+                    &s.group,
+                    start,
+                    s.end,
+                    rows[from..to].iter().map(|o| o.span.span()),
+                )
+            });
+            let limit = s.start.and_then(|t| limits.at(&s.group, t));
+            update.execute(params![
+                r.rowid,
+                job_key(&s.group, &r.cwd, &r.command),
+                limit,
+                conc.map(|c| c.grp),
+                conc.map(|c| c.all),
+                conc.map(|c| c.grp_waiting),
+            ])?;
+            updated += 1;
+        }
+        drop(update);
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Each group's `max` over time, from the audit log plus the current value.
+    fn limit_history(&self) -> rusqlite::Result<LimitHistory> {
+        let mut changes: HashMap<String, Vec<(u64, String, String)>> = HashMap::new();
+        let mut st = self
+            .0
+            .prepare("SELECT ts_ms, key, old, new FROM audit ORDER BY ts_ms")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let key: String = r.get(1)?;
+            let Some(group) = key
+                .strip_prefix("group.")
+                .and_then(|k| k.strip_suffix(".max"))
+            else {
+                continue;
+            };
+            changes
+                .entry(group.to_string())
+                .or_default()
+                .push((r.get(0)?, r.get(2)?, r.get(3)?));
+        }
+        let current = self
+            .groups()?
+            .into_iter()
+            .map(|g| (g.name, g.max))
+            .collect();
+        Ok(LimitHistory { changes, current })
+    }
+
+    /// Runs overlapping `[from, to)` while queued or running.
+    pub fn spans_overlapping(&self, from: u64, to: u64) -> rusqlite::Result<Vec<SpanRow>> {
+        let mut st = self.0.prepare_cached(
+            "SELECT grp, enqueued_ms, started_ms, ended_ms FROM history
+             WHERE ended_ms > ?1 AND enqueued_ms < ?2",
+        )?;
+        st.query_map(params![from, to], |r| {
+            Ok(SpanRow {
+                group: r.get(0)?,
+                enq: r.get(1)?,
+                start: r.get(2)?,
+                end: r.get(3)?,
+            })
+        })?
+        .collect()
     }
 
     pub fn settings(&self) -> rusqlite::Result<Vec<(String, String)>> {
@@ -222,8 +431,12 @@ impl Db {
             .execute(
                 "INSERT INTO history
                  (id, grp, command, cwd, enqueued_ms, started_ms, ended_ms,
-                  exit_code, outcome, avg_cpu, max_rss)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  exit_code, outcome, avg_cpu, max_rss,
+                  job_key, limit_at_start, grp_conc, all_conc, grp_waiting, cpu_ms,
+                  sys_mem_peak, psi_cpu_some, psi_mem_some, psi_mem_full, psi_io_full,
+                  oom_kills, mem_level_max)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                         ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     h.id,
                     h.group,
@@ -235,7 +448,20 @@ impl Db {
                     h.exit_code,
                     h.outcome,
                     h.avg_cpu,
-                    h.max_rss
+                    h.max_rss,
+                    h.job_key,
+                    h.limit_at_start,
+                    h.conc.map(|c| c.grp),
+                    h.conc.map(|c| c.all),
+                    h.conc.map(|c| c.grp_waiting),
+                    h.cpu_ms,
+                    h.sys_mem_peak,
+                    h.stalls.and_then(|s| s.cpu_some),
+                    h.stalls.and_then(|s| s.mem_some),
+                    h.stalls.and_then(|s| s.mem_full),
+                    h.stalls.and_then(|s| s.io_full),
+                    h.stalls.and_then(|s| s.oom_kills),
+                    h.mem_level_max
                 ],
             )
             .map(drop)
@@ -317,5 +543,38 @@ impl Db {
         self.0
             .execute("DELETE FROM audit WHERE ts_ms < ?1", [before_ms])
             .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::LimitHistory;
+
+    #[test]
+    fn limit_at_start_reads_audit_around_the_run() {
+        let change = |ts, old: &str, new: &str| (ts, old.to_string(), new.to_string());
+        let h = LimitHistory {
+            changes: HashMap::from([(
+                "g".to_string(),
+                vec![change(100, "1", "3"), change(200, "3", "2")],
+            )]),
+            current: HashMap::from([("g".to_string(), 2), ("quiet".to_string(), 4)]),
+        };
+        assert_eq!(
+            h.at("g", 50),
+            Some(1),
+            "before any change: the first old value"
+        );
+        assert_eq!(
+            h.at("g", 100),
+            Some(3),
+            "a change at the start time applies"
+        );
+        assert_eq!(h.at("g", 150), Some(3));
+        assert_eq!(h.at("g", 900), Some(2));
+        assert_eq!(h.at("quiet", 5), Some(4), "never changed: today's value");
+        assert_eq!(h.at("gone", 5), None);
     }
 }

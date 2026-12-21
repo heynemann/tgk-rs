@@ -1,4 +1,6 @@
 mod db;
+mod pressure;
+mod runstats;
 mod sampler;
 mod state;
 
@@ -331,9 +333,9 @@ fn dispatch(
             }
             None
         }
-        Req::Exited { code } => {
+        Req::Exited { code, cpu_ms } => {
             if let Some(id) = entry.take() {
-                s.exited(&id, code);
+                s.exited(&id, code, cpu_ms);
             }
             None
         }

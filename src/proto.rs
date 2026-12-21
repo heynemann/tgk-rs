@@ -32,6 +32,9 @@ pub enum Req {
     },
     Exited {
         code: i32,
+        /// CPU time of the child and the descendants it reaped; absent from older CLIs.
+        #[serde(default)]
+        cpu_ms: Option<u64>,
     },
     WaitTimeout,
     Status {

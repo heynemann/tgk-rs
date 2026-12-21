@@ -197,18 +197,24 @@ startup, and treat missing as *unknown*, not *no pressure*.
 ### 5.2 Per-run data (new `history` columns)
 
 Each is O(1) per run: snapshot a cumulative counter at start, subtract at end.
+Implemented as listed (`src/server/db.rs` `HISTORY_COLUMNS`); rows written before the
+columns existed are backfilled at server start where the last column says so.
 
 | Column | Meaning | Backfillable |
 |---|---|---|
-| `job_key` | hash(group, normalized command, cwd) | yes |
+| `job_key` | FNV-1a of (group, checkout, normalized command); git worktrees map to their main checkout | yes (worktrees deleted since fall back to their own path) |
 | `limit_at_start` | group max when the run started | yes, from `audit` |
-| `grp_conc_avg`, `all_conc_avg` | time-averaged running runs (same group / all groups) during the run | yes, by sweeping intervals |
-| `grp_wait_avg` | time-averaged waiters in the group during the run | yes |
-| `cpu_secs` | cumulative CPU incl. reaped children | no |
-| `mem_peak` | per-run peak (cgroup `memory.peak` or best available) | no (keep `max_rss`) |
-| `psi_cpu_some`, `psi_mem_some`, `psi_mem_full`, `psi_io_full` | stall % over the run (Δtotal/Δt) | no; NULL on macOS |
-| `mem_pressure_max` | max macOS pressure level during the run | no; NULL on Linux |
-| `oom` | killed by SIGKILL/OOM | partial (`exit_code` 137) |
+| `grp_conc`, `all_conc` | time-averaged running runs (same group / all groups) during the run, the run itself included | yes, by sweeping intervals |
+| `grp_waiting` | time-averaged waiters in the group during the run | yes |
+| `cpu_ms` | CPU time of the child and its reaped descendants, from `wait4` rusage in the CLI | no |
+| `sys_mem_peak` | peak system memory in use (total − available) while the run ran; includes Docker, the IDE and other groups | no |
+| `psi_cpu_some`, `psi_mem_some`, `psi_mem_full`, `psi_io_full` | stall % over the run (Δtotal/Δt between 2 s samples) | no; NULL on macOS |
+| `mem_level_max` | max macOS pressure level during the run | no; NULL on Linux |
+| `oom_kills` | system OOM kills (`/proc/vmstat oom_kill`) during the run | no; NULL on macOS |
+
+Per-run peak memory stays the sampled process-tree RSS (`max_rss`). Summing PSS from
+`smaps_rollup` instead measured 335 ms per pass over 146 processes on the WSL2 machine
+from §1, too slow for a 2 s tick; a cgroup per run (phase 5) gives `memory.peak` for free.
 
 Optional: a 30 s `load_buckets` table (system busy cores, memory, PSI, running count
 per group). A non-negative least-squares fit then gives each group's *marginal*

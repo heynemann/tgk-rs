@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-use super::{Shared, state::SysSample};
+use super::{Shared, pressure::Pressure, state::SysSample};
 use crate::util::{now_ms, percent};
 
 pub struct Sampler {
@@ -35,7 +35,9 @@ impl Sampler {
             ts: now_ms(),
             cpu: f64::from(self.sys.global_cpu_usage()),
             mem: percent(self.sys.used_memory(), total),
+            mem_used: total.saturating_sub(self.sys.available_memory()),
             swap: self.sys.used_swap(),
+            pressure: Pressure::read(),
         };
         let ncpu = self.sys.cpus().len();
         st.lock()

@@ -5,7 +5,11 @@ use std::{
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::db::{Db, EntryRow, GroupRow, HistStats, HistoryRow};
+use super::{
+    db::{Db, EntryRow, GroupRow, HistStats, HistoryRow},
+    pressure::{Pressure, Stalls},
+    runstats::{Concurrency, Span, concurrency, job_key},
+};
 use crate::{
     proto::{
         AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, KickReason, LoadSample, Resp,
@@ -65,6 +69,14 @@ pub struct Entry {
     pub cpu_sum: f64,
     pub samples: u32,
     pub max_rss: u64,
+    /// Group `max` when the run was granted; unknown for runs restored after a restart.
+    pub limit_at_start: Option<u32>,
+    /// Latest `(ts, counters)` sample when the run was granted.
+    pub start_pressure: Option<(u64, Pressure)>,
+    pub sys_mem_peak: Option<u64>,
+    pub mem_level_max: Option<u8>,
+    /// CPU time of the child and its reaped descendants, reported by the CLI at exit.
+    pub cpu_ms: Option<u64>,
 }
 
 impl Entry {
@@ -96,6 +108,11 @@ impl Entry {
             cpu_sum: 0.0,
             samples: 0,
             max_rss: 0,
+            limit_at_start: None,
+            start_pressure: None,
+            sys_mem_peak: None,
+            mem_level_max: None,
+            cpu_ms: None,
         }
     }
 
@@ -150,7 +167,10 @@ pub struct SysSample {
     pub ts: u64,
     pub cpu: f64,
     pub mem: f64,
+    /// Bytes in use: total minus available.
+    pub mem_used: u64,
     pub swap: u64,
+    pub pressure: Pressure,
 }
 
 pub struct State {
@@ -271,6 +291,9 @@ impl State {
                 .insert(g.name, Group::new(g.max, g.max_runtime_ms, g.last_used_ms));
         }
         st.restore_entries(now);
+        if let Some(n) = db_ok(headless, st.db.backfill()).filter(|n| *n > 0) {
+            st.log(&format!("backfilled run statistics for {n} history rows"));
+        }
         st.audit = db_ok(headless, st.db.recent_audit(AUDIT_KEEP))
             .unwrap_or_default()
             .into();
@@ -428,10 +451,11 @@ impl State {
         }
     }
 
-    pub fn exited(&mut self, id: &str, code: i32) {
-        let Some(e) = self.entries.get(id) else {
+    pub fn exited(&mut self, id: &str, code: i32, cpu_ms: Option<u64>) {
+        let Some(e) = self.entries.get_mut(id) else {
             return;
         };
+        e.cpu_ms = cpu_ms;
         let outcome = match e.kicked {
             Some(KickReason::Kicked) => "kicked",
             Some(KickReason::RuntimeTimeout) => "runtime_timeout",
@@ -466,6 +490,10 @@ impl State {
             g.waiting.retain(|w| w != id);
             g.last_used_ms = now;
         }
+        let key = job_key(&e.group, &e.cwd, &e.command);
+        let conc = e
+            .started_ms
+            .and_then(|start| self.run_concurrency(&e, start, now));
         let row = HistoryRow {
             id,
             group: &e.group,
@@ -478,12 +506,48 @@ impl State {
             outcome,
             avg_cpu: e.avg_cpu(),
             max_rss: (e.samples > 0).then_some(e.max_rss),
+            job_key: &key,
+            limit_at_start: e.limit_at_start,
+            conc,
+            cpu_ms: e.cpu_ms,
+            sys_mem_peak: e.sys_mem_peak,
+            stalls: self.stalls_since(e.start_pressure),
+            mem_level_max: e.mem_level_max,
         };
         db_ok(self.headless, self.db.insert_history(&row));
         db_ok(self.headless, self.db.delete_entry(id));
         let exit = code.map(|c| format!(" (exit {c})")).unwrap_or_default();
         self.log(&format!("{}: {id} {outcome}{exit}", e.group));
         self.schedule();
+    }
+
+    /// Concurrency the finished run `e` saw, from history plus the live queue.
+    fn run_concurrency(&self, e: &Entry, start: u64, end: u64) -> Option<Concurrency> {
+        let past = db_ok(self.headless, self.db.spans_overlapping(start, end))?;
+        let live = self.entries.values().map(|o| Span {
+            group: &o.group,
+            enq: o.enqueued_ms,
+            start: o.started_ms.filter(|_| o.running),
+            end,
+        });
+        let me = Span {
+            group: &e.group,
+            enq: e.enqueued_ms,
+            start: Some(start),
+            end,
+        };
+        concurrency(
+            &e.group,
+            start,
+            end,
+            past.iter().map(|s| s.span()).chain(live).chain([me]),
+        )
+    }
+
+    fn stalls_since(&self, start: Option<(u64, Pressure)>) -> Option<Stalls> {
+        let (t0, p0) = start?;
+        let last = self.sys.back()?;
+        Some(last.pressure.since(&p0, last.ts.saturating_sub(t0)))
     }
 
     pub fn schedule(&mut self) {
@@ -493,8 +557,10 @@ impl State {
             groups,
             entries,
             db,
+            sys,
             ..
         } = self;
+        let start_pressure = sys.back().map(|s| (s.ts, s.pressure));
         for (name, g) in groups.iter_mut() {
             let mut running = entries
                 .values()
@@ -513,6 +579,8 @@ impl State {
                 e.running = true;
                 e.started_ms = Some(now);
                 e.last_position_sent = None;
+                e.limit_at_start = Some(g.max);
+                e.start_pressure = start_pressure;
                 let _ = owner.send(Resp::Granted {
                     waited_ms: now.saturating_sub(e.enqueued_ms),
                 });
@@ -856,6 +924,10 @@ impl State {
         self.ncpu = ncpu.max(1);
         self.total_mem = total_mem;
         for e in self.entries.values_mut() {
+            if e.running {
+                e.sys_mem_peak = e.sys_mem_peak.max(Some(s.mem_used));
+                e.mem_level_max = e.mem_level_max.max(s.pressure.mem_level);
+            }
             if let Some(&(cpu, rss)) = cpu_rss_by_entry.get(&e.id) {
                 e.cpu = Some(cpu);
                 e.rss = Some(rss);
