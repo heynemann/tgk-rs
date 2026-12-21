@@ -12,9 +12,13 @@ installers = ["shell", "homebrew"]
 # Target platforms to build apps for (Rust target-triple syntax)
 # Unix only (Unix sockets, process groups); musl builds are fully static.
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]
-# Homebrew formula is pushed to this tap on release (needs HOMEBREW_TAP_TOKEN secret)
+# Tap named in the release notes' brew install line
 tap = "heynemann/homebrew-tap"
-publish-jobs = ["homebrew"]
+# Formula is rendered, checked with brew style/audit/test and pushed to the tap by
+# .github/workflows/publish-homebrew.yml (needs HOMEBREW_TAP_TOKEN secret)
+publish-jobs = ["./publish-homebrew"]
+# It replaces the release's tgk.rb asset with the checked formula
+github-custom-job-permissions = { "publish-homebrew" = { contents = "write" } }
 formula = "tgk"
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
