@@ -210,7 +210,7 @@ columns existed are backfilled at server start where the last column says so.
 | `sys_mem_peak` | peak system memory in use (total − available) while the run ran; includes Docker, the IDE and other groups | no |
 | `psi_cpu_some`, `psi_mem_some`, `psi_mem_full`, `psi_io_full` | stall % over the run (Δtotal/Δt between 2 s samples) | no; NULL on macOS |
 | `mem_level_max` | max macOS pressure level during the run | no; NULL on Linux |
-| `oom_kills` | system OOM kills (`/proc/vmstat oom_kill`) during the run | no; NULL on macOS |
+| `oom_kills` | OOM kills anywhere on the system (`/proc/vmstat oom_kill`) during the run, including kills by a cgroup's own memory limit | no; NULL on macOS |
 
 Per-run peak memory stays the sampled process-tree RSS (`max_rss`). Summing PSS from
 `smaps_rollup` instead measured 335 ms per pass over 146 processes on the WSL2 machine
@@ -246,7 +246,9 @@ The 2 s sampler only feeds the safety path.
 never below 1):
 - Linux: PSI `memory full` ≥ 10% during ≥ 2 runs that ran with others in the group.
 - macOS: pressure level ≥ 2 (warning) during ≥ 2 such runs.
-- Any run of the group OOM-killed.
+- Any OOM kill during such a run while system memory in use peaked at ≥ 90% of RAM.
+  Below that, a cgroup hit its own limit (a container, a `systemd-run` scope), which
+  says nothing about concurrency.
 - Target: the group at its limit with the largest `running × req`, not the hottest
   CPU user.
 
@@ -348,8 +350,9 @@ recorded history (the harness behind §1.2/§1.4, ported to a Rust test fixture)
    deltas. Instead of root-only cumulative counters on the 2 s tick, the CLI reports
    the child's CPU time from `wait4` rusage at exit, which includes every reaped
    descendant however short-lived; the all-process refresh stays for the live display.
-2. **Shadow mode.** *Done* (`src/server/advisor.rs`). Run the new evaluator alongside
-   the old one and log would-be suggestions with evidence, without showing them. This
+2. **Shadow mode.** *Done* (`src/server/advisor.rs`). Run the new evaluator and log
+   would-be suggestions with evidence, without showing them. The old rules ran
+   alongside it in 0.3.0 and were removed in 0.3.1, so nothing is suggested live. This
    is RFC 7196's "calculate but do not damp". Events go to the server log and the
    `shadow` table; `tgk suggestions shadow` lists them. Differences from §5.3–§5.4,
    all because nothing in shadow mode is accepted or dismissed:
@@ -367,9 +370,9 @@ recorded history (the harness behind §1.2/§1.4, ported to a Rust test fixture)
    - Replayed over the §1 history (with `sys_mem_peak` reconstructed as 10 GiB plus
      overlapping runs' peaks), it makes no limit changes and one note:
      docker-integration queues but one more run would not fit in memory.
-3. **Cut over.** Replace `evaluate_suggestions`, `propose_*` and the cooldown map
-   with the §5.3 rules and §5.4 state (persisted in SQLite so a restart doesn't
-   forget dismissals). Remove the old thresholds and constants.
+3. **Cut over.** Feed the §5.3 rules into the live suggestions, with §5.4 state
+   persisted in SQLite so a restart doesn't forget dismissals. The old rules and their
+   thresholds are already gone.
 4. **Lifecycle and UX.** Snooze, dismiss reasons, the `?` pane, verification and
    revert verdicts, and acceptance-rate tracking per rule (target ≈ 60% accepted,
    Bates 2003).

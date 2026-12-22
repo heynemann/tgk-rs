@@ -1,8 +1,7 @@
 //! Shadow-mode concurrency advisor (docs/suggestions-research.md §5.3–§5.4).
 //!
-//! Decides from finished runs over days instead of a 5-minute utilization window, and
-//! only reports what it would suggest; the live suggestions still come from
-//! `State::evaluate_suggestions` until the cut-over.
+//! Decides from finished runs over days instead of a short utilization window, and only
+//! reports what it would suggest; no live suggestions are made until the cut-over.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -31,6 +30,8 @@ const MIN_BINDING: f64 = 0.20;
 const MEM_BUDGET: f64 = 0.85;
 const REQ_MARGIN: f64 = 1.15;
 const OOM_BUMP: f64 = 1.2;
+/// Share of RAM in use above which an OOM kill counts as the machine running out.
+const OOM_SYS_MEM: f64 = 0.90;
 const MIN_PEAKS: usize = 5;
 const MIN_AT_LIMIT: usize = 3;
 const MIN_BAND: usize = 5;
@@ -80,13 +81,24 @@ impl Run {
         self.grp_conc.is_some_and(|c| c >= CROWDED)
     }
 
-    fn oom(&self) -> bool {
+    /// The machine ran out of memory during the run. The kernel's counter also counts
+    /// kills by a cgroup's own memory limit (containers, `systemd-run` scopes), which say
+    /// nothing about concurrency, so memory must have been nearly full too.
+    fn oom(&self, total_mem: u64) -> bool {
         self.oom_kills.is_some_and(|k| k > 0)
+            && self
+                .sys_mem_peak
+                .is_some_and(|m| as_f64(m) >= as_f64(total_mem) * OOM_SYS_MEM)
     }
 
     fn pressured(&self) -> bool {
         self.psi_mem_full.is_some_and(|p| p >= PSI_MEM_FULL_BAR)
             || self.mem_level_max.is_some_and(|l| l >= MAC_WARNING)
+    }
+
+    /// Hard memory evidence against running this many at once.
+    fn memory_incident(&self, total_mem: u64) -> bool {
+        self.crowded() && (self.oom(total_mem) || self.pressured())
     }
 }
 
@@ -398,11 +410,11 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
     };
 
     // Safety path: hard memory evidence at the current limit, settled or not.
-    ev.oom_incidents = at_m.iter().filter(|r| r.crowded() && r.oom()).count();
-    ev.incidents = at_m
+    ev.oom_incidents = at_m
         .iter()
-        .filter(|r| r.crowded() && (r.oom() || r.pressured()))
+        .filter(|r| r.crowded() && r.oom(total_mem))
         .count();
+    ev.incidents = at_m.iter().filter(|r| r.memory_incident(total_mem)).count();
     if m >= 2 && (ev.oom_incidents >= 1 || ev.incidents >= 2) {
         return propose(
             Kind::Decrease,
@@ -512,10 +524,7 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
     if wait_per_day < MIN_WAIT_MIN_PER_DAY || ev.binding_share.is_none_or(|b| b < MIN_BINDING) {
         return Verdict::Hold("limit does not bind");
     }
-    if g.runs
-        .iter()
-        .any(|r| r.crowded() && (r.oom() || r.pressured()))
-    {
+    if g.runs.iter().any(|r| r.memory_incident(total_mem)) {
         return Verdict::Hold("memory pressure seen in the lookback");
     }
     if failure_rise {
@@ -532,7 +541,7 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
     if peaks.len() < MIN_PEAKS {
         return Verdict::Hold("too few runs to size memory");
     }
-    let bump = if g.runs.iter().any(|r| r.oom()) {
+    let bump = if g.runs.iter().any(|r| r.oom(total_mem)) {
         OOM_BUMP
     } else {
         1.0
@@ -1084,6 +1093,31 @@ mod tests {
             proposed(&verdict(2, &runs, &changes)),
             (Kind::Decrease, 2, 1, true)
         );
+    }
+
+    #[test]
+    fn oom_kills_count_only_when_the_machine_was_out_of_memory() {
+        let killed_at = |sys_mem_peak| {
+            let mut runs = queued(2, 20);
+            runs[0].oom_kills = Some(2);
+            runs[0].sys_mem_peak = Some(sys_mem_peak);
+            verdict(2, &runs, &[])
+        };
+        assert_eq!(proposed(&killed_at(45 * GIB)), (Kind::Decrease, 2, 1, true));
+        // Half the RAM free: a test hit its own cgroup's limit, so nothing changes
+        // compared to the same runs without the kills.
+        let capped = killed_at(24 * GIB);
+        assert_eq!(proposed(&capped), (Kind::Trial, 2, 3, false));
+        let Verdict::Propose(p) = capped else {
+            unreachable!("proposed() checked it")
+        };
+        assert_eq!((p.evidence.incidents, p.evidence.oom_incidents), (0, 0));
+        assert_eq!(p.evidence.req_bytes, {
+            let Verdict::Propose(clean) = verdict(2, &queued(2, 20), &[]) else {
+                panic!("clean runs propose a trial")
+            };
+            clean.evidence.req_bytes
+        });
     }
 
     #[test]
