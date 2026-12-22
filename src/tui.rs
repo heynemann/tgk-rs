@@ -917,8 +917,8 @@ fn draw_suggestions(f: &mut Frame, app: &App, view: &View, area: Rect) {
     let block = panel("Suggestions", false);
     if view.suggestions.is_empty() {
         let empty = Paragraph::new(vec![
-            Line::from("No suggestions.").fg(MUTED),
-            Line::from("Checked every 30s once a minute of load samples exists.").fg(MUTED),
+            Line::from("Suggestions are off while tgk learns from your runs.").fg(MUTED),
+            Line::from("See its trial log: tgk suggestions shadow").fg(MUTED),
         ])
         .wrap(Wrap { trim: false })
         .block(block);

@@ -248,7 +248,7 @@ Durations accept `1500ms`, `30s`, `5m`, `1h` and `2d`. A bare number means secon
 - **A connection holds a slot.** If the CLI dies, the kernel closes its socket and the server frees the slot. No stale lock files.
 - **Kicks target the process group.** Children and grandchildren in that group get the signal too.
 - **Queues survive restarts.** The server stores entries in SQLite. Clients reconnect with their entry IDs to reclaim running slots and queue positions within the reclaim window.
-- **Suggestions use system load.** Every 30 seconds, the server reviews the last five minutes. It suggests raising a limit when runs waited despite spare CPU and memory, or lowering one when the machine was overloaded or swapping.
+- **Suggestions are off for now.** The old rules flip-flopped, so they're gone. Their replacement decides from up to seven days of finished runs, and for now only logs what it would suggest. See that log with `tgk suggestions shadow`.
 
 <details>
 <summary>Database and socket locations</summary>

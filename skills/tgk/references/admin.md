@@ -52,7 +52,7 @@ tgk move <entry-id> --to 1 --json # {"message": ...}; reorder a waiting entry; 1
 
 ## Suggestions
 
-The server proposes `+1` when runs waited while CPU and memory had headroom, and `-1` when the machine is overloaded or swapping.
+Live suggestions are off while the history-based advisor below is being tuned, so `items` is always empty for now.
 
 ```sh
 tgk suggestions --json            # {"items": [{"id", "group", "from", "to", "reason", "created_ms"}]}
@@ -60,7 +60,7 @@ tgk suggestions accept <id> --json
 tgk suggestions dismiss <id> --json
 ```
 
-A second, history-based advisor runs in shadow mode: it decides from finished runs over the last 7 days (queueing, whether one more run fits in memory, slowdown per extra run, memory stalls) and only records what it would suggest. Nothing it reports can be accepted.
+The advisor runs in shadow mode: it decides from finished runs over the last 7 days (queueing, whether one more run fits in memory, slowdown per extra run, memory stalls) and only records what it would suggest. Nothing it reports can be accepted.
 
 ```sh
 tgk suggestions shadow --limit 20 --json

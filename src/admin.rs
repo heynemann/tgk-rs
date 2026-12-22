@@ -39,7 +39,9 @@ pub fn request(req: &Req, json: bool) -> i32 {
         }
         Resp::ConfigChanged { key, old, new } => println!("{key}: {old} → {new}"),
         Resp::Done { message } => println!("{message}"),
-        Resp::Suggestions { items } if items.is_empty() => println!("no suggestions"),
+        Resp::Suggestions { items } if items.is_empty() => println!(
+            "no suggestions: off while tgk learns from your runs (see `tgk suggestions shadow`)"
+        ),
         Resp::Suggestions { items } => {
             for s in items {
                 println!(

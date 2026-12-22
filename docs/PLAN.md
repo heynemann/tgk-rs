@@ -140,14 +140,11 @@ Containers started via the Docker daemon only show up in system totals.
 
 ## Suggestions
 
-Evaluated every 30s over a rolling 5-minute window (needs ≥60s of samples):
-
-- **+1** when the group had waiters, system CPU < 60%, memory < 70%, and the
-  group's average per-run cost still fits under those thresholds.
-- **−1** when CPU > 90%, memory > 85% or swap grew; targets the running group
-  with the highest CPU cost and `max > 1`.
-- At most one suggestion per group per 10 minutes. Never auto-applied: accept or
-  dismiss from the TUI (`a`/`d`) or `tgk suggestions accept|dismiss <id>`.
+Decided from up to 7 days of finished runs; rules, evidence and rollout are in
+[suggestions-research.md](suggestions-research.md). Currently in shadow mode: nothing
+is suggested live, and `tgk suggestions shadow` lists what would have been. Never
+auto-applied: once live, accept or dismiss from the TUI (`a`/`d`) or
+`tgk suggestions accept|dismiss <id>`.
 
 ## TUI
 

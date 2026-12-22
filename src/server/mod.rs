@@ -170,7 +170,6 @@ async fn housekeeping(st: Shared) {
         s.tick(now);
         if n.is_multiple_of(30) {
             s.refresh_hist(now);
-            s.evaluate_suggestions(now);
             s.shadow_tick(now);
         }
         if n.is_multiple_of(3600) {

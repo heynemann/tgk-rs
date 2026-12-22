@@ -16,7 +16,7 @@ use crate::{
         AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, KickReason, LoadSample, Resp,
         ShadowEvent, Suggestion,
     },
-    util::{count_f64, fmt_duration, now_ms, parse_duration, percent, valid_group},
+    util::{count_f64, fmt_duration, now_ms, parse_duration, valid_group},
 };
 
 pub type Tx = UnboundedSender<Resp>;
@@ -29,9 +29,6 @@ pub const SETTINGS: [(&str, u64); 4] = [
 ];
 
 const WINDOW_MS: u64 = 5 * 60_000;
-const MIN_WINDOW_MS: u64 = 60_000;
-const SUGGEST_COOLDOWN_MS: u64 = 10 * 60_000;
-const SWAP_GROWTH_BYTES: u64 = 64 << 20;
 const AUDIT_KEEP: usize = 200;
 const DASHBOARD_AUDIT: usize = 100;
 const TOAST_MS: u64 = 4_000;
@@ -143,7 +140,6 @@ pub struct Group {
     pub max_runtime_ms: Option<u64>,
     pub last_used_ms: u64,
     pub waiting: Vec<String>,
-    pub last_waiter_ms: u64,
     pub hist: HistStats,
 }
 
@@ -179,9 +175,8 @@ pub struct State {
     pub entries: HashMap<String, Entry>,
     pub groups: BTreeMap<String, Group>,
     settings: BTreeMap<&'static str, u64>,
+    /// Empty while the advisor runs in shadow mode; it fills this after the cut-over.
     pub suggestions: Vec<Suggestion>,
-    next_suggestion: u64,
-    last_suggestion: HashMap<String, u64>,
     shadow: Shadow,
     pub sys: VecDeque<SysSample>,
     pub ncpu: usize,
@@ -271,8 +266,6 @@ impl State {
             groups: BTreeMap::new(),
             settings: SETTINGS.into_iter().collect(),
             suggestions: Vec::new(),
-            next_suggestion: 1,
-            last_suggestion: HashMap::new(),
             shadow: Shadow::default(),
             sys: VecDeque::new(),
             ncpu: 1,
@@ -597,7 +590,6 @@ impl State {
             if g.waiting.is_empty() {
                 continue;
             }
-            g.last_waiter_ms = now;
             let started: Vec<u64> = entries
                 .values()
                 .filter(|e| e.running && &e.group == name)
@@ -944,9 +936,6 @@ impl State {
             }
         }
         let now = s.ts;
-        for g in self.groups.values_mut().filter(|g| !g.waiting.is_empty()) {
-            g.last_waiter_ms = now;
-        }
         self.sys.push_back(s);
         while self
             .sys
@@ -955,110 +944,6 @@ impl State {
         {
             self.sys.pop_front();
         }
-    }
-
-    fn machine_share_per_run(&self, name: &str, g: &Group) -> Option<(f64, f64)> {
-        let sampled: Vec<&Entry> = self
-            .entries
-            .values()
-            .filter(|e| e.group == name && e.samples > 0)
-            .collect();
-        let live_cpu: Vec<f64> = sampled.iter().filter_map(|e| e.avg_cpu()).collect();
-        let live_rss: Vec<u64> = sampled.iter().map(|e| e.max_rss).collect();
-        let cpu = g.hist.avg_cpu.or_else(|| average(&live_cpu))?;
-        let rss = g.hist.avg_rss.or_else(|| average_u64(&live_rss))?;
-        Some((cpu / count_f64(self.ncpu), percent(rss, self.total_mem)))
-    }
-
-    fn suggestion_cooling(&self, group: &str, now: u64) -> bool {
-        self.last_suggestion
-            .get(group)
-            .is_some_and(|t| now.saturating_sub(*t) < SUGGEST_COOLDOWN_MS)
-            || self.suggestions.iter().any(|x| x.group == group)
-    }
-
-    pub fn evaluate_suggestions(&mut self, now: u64) {
-        let (Some(first), Some(last)) = (self.sys.front(), self.sys.back()) else {
-            return;
-        };
-        if last.ts.saturating_sub(first.ts) < MIN_WINDOW_MS {
-            return;
-        }
-        let swapping = last.swap > first.swap + SWAP_GROWTH_BYTES;
-        let cpu_samples: Vec<f64> = self.sys.iter().map(|s| s.cpu).collect();
-        let mem_samples: Vec<f64> = self.sys.iter().map(|s| s.mem).collect();
-        let cpu = average(&cpu_samples).unwrap_or_default();
-        let mem = average(&mem_samples).unwrap_or_default();
-        let proposals = if cpu > 90.0 || mem > 85.0 || swapping {
-            let why = if swapping {
-                "system is swapping".to_string()
-            } else {
-                format!("system busy (CPU {cpu:.0}%, memory {mem:.0}%)")
-            };
-            self.propose_decrease(now, &why)
-        } else if cpu < 60.0 && mem < 70.0 {
-            self.propose_increases(now, cpu, mem)
-        } else {
-            Vec::new()
-        };
-        for (group, from, to, reason) in proposals {
-            self.log(&format!("suggestion: {group} {from} → {to}: {reason}"));
-            self.last_suggestion.insert(group.clone(), now);
-            self.suggestions.push(Suggestion {
-                id: self.next_suggestion,
-                group,
-                from,
-                to,
-                reason,
-                created_ms: now,
-            });
-            self.next_suggestion += 1;
-        }
-    }
-
-    fn propose_decrease(&self, now: u64, why: &str) -> Vec<(String, u32, u32, String)> {
-        self.groups
-            .iter()
-            .filter(|(name, g)| g.max > 1 && !self.suggestion_cooling(name, now))
-            .map(|(name, g)| {
-                let load: f64 = self
-                    .entries
-                    .values()
-                    .filter(|e| &e.group == name && e.running)
-                    .filter_map(|e| e.cpu)
-                    .sum();
-                (name, g, load)
-            })
-            .filter(|(_, _, load)| *load > 0.0)
-            .max_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(name, g, _)| {
-                vec![(
-                    name.clone(),
-                    g.max,
-                    g.max - 1,
-                    format!("{why}; {name} uses the most CPU"),
-                )]
-            })
-            .unwrap_or_default()
-    }
-
-    fn propose_increases(&self, now: u64, cpu: f64, mem: f64) -> Vec<(String, u32, u32, String)> {
-        self.groups
-            .iter()
-            .filter(|(name, g)| {
-                g.max > 0
-                    && !self.suggestion_cooling(name, now)
-                    && now.saturating_sub(g.last_waiter_ms) <= WINDOW_MS
-                    && self
-                        .machine_share_per_run(name, g)
-                        .is_none_or(|(c, m)| cpu + c < 60.0 && mem + m < 70.0)
-            })
-            .map(|(name, g)| {
-                let reason =
-                    format!("runs waited while CPU {cpu:.0}% and memory {mem:.0}% had headroom");
-                (name.clone(), g.max, g.max + 1, reason)
-            })
-            .collect()
     }
 
     /// Runs the shadow advisor: the live safety path every call, and the run-history
