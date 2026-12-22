@@ -1,6 +1,6 @@
 [package]
 name = "tgk"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Test gatekeeper: limit how many test runs of each group execute at once on your machine"
