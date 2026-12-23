@@ -4,7 +4,9 @@ use std::{
 };
 
 use ratatui::{
-    Frame,
+    Frame, Terminal,
+    backend::Backend,
+    buffer::{self, Buffer},
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style, Stylize},
@@ -30,6 +32,8 @@ const WARN: Color = Color::Yellow;
 const BAD: Color = Color::Red;
 const REFRESH: Duration = Duration::from_millis(500);
 const FRAME: Duration = Duration::from_millis(125);
+/// How often every cell is rewritten, so a screen the terminal damaged heals by itself.
+const REPAINT: Duration = Duration::from_secs(5);
 const MARQUEE_STEP: Duration = Duration::from_millis(250);
 const MARQUEE_PAUSE_FRAMES: usize = 4;
 const FLASH_FOR: Duration = Duration::from_secs(4);
@@ -198,20 +202,9 @@ pub fn run(mode: Mode) -> io::Result<()> {
     let mut term = ratatui::init();
     let mut remote = Remote::default();
     let mut view = View::default();
-    let mut app = App {
-        mode,
-        offline: None,
-        focus: Focus::Groups,
-        group: 0,
-        entry: 0,
-        suggestion: 0,
-        overlay: Overlay::None,
-        flash: None,
-        home: std::env::var("HOME").unwrap_or_default(),
-        started: Instant::now(),
-        scrolling: std::cell::Cell::new(false),
-    };
+    let mut app = App::new(mode);
     let mut fetched: Option<Instant> = None;
+    let mut repainted: Option<Instant> = None;
     let result = (|| loop {
         if fetched.is_none_or(|at| at.elapsed() >= REFRESH) {
             match remote.dashboard() {
@@ -225,7 +218,11 @@ pub fn run(mode: Mode) -> io::Result<()> {
         }
         app.clamp(&view);
         app.scrolling.set(false);
-        term.draw(|f| draw(f, &app, &view))?;
+        let full = repainted.is_none_or(|at| at.elapsed() >= REPAINT);
+        paint(&mut term, &app, &view, full)?;
+        if full {
+            repainted = Some(Instant::now());
+        }
         let until_fetch = fetched.map_or(REFRESH, |at| REFRESH.saturating_sub(at.elapsed()));
         let wait = if app.scrolling.get() {
             FRAME.min(until_fetch)
@@ -235,20 +232,65 @@ pub fn run(mode: Mode) -> io::Result<()> {
         if !event::poll(wait)? {
             continue;
         }
-        if let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            if app.on_key(key, &mut remote, &view) == Next::Quit {
-                return Ok(());
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if app.on_key(key, &mut remote, &view) == Next::Quit {
+                    return Ok(());
+                }
+                fetched = None;
             }
-            fetched = None;
+            // The size may already be back to what ratatui last saw, but the terminal can
+            // have dropped cells in between.
+            Event::Resize(..) => repainted = None,
+            _ => {}
         }
     })();
     ratatui::restore();
     result
 }
 
+/// Draws a frame. ratatui only sends the cells that changed since the last one, so
+/// anything the terminal lost (or something else wrote over) would stay broken; `full`
+/// rewrites every cell, blanks included, without clearing first so it doesn't flicker.
+fn paint<B: Backend>(
+    term: &mut Terminal<B>,
+    app: &App,
+    view: &View,
+    full: bool,
+) -> Result<(), B::Error> {
+    let mut frame = None;
+    term.draw(|f| {
+        draw(f, app, view);
+        if full {
+            frame = Some(f.buffer_mut().clone());
+        }
+    })?;
+    if let Some(frame) = frame {
+        // A private-use symbol no widget draws, so every cell counts as changed.
+        let unknown = Buffer::filled(frame.area, buffer::Cell::new("\u{E000}"));
+        term.backend_mut().draw(unknown.diff(&frame).into_iter())?;
+        term.backend_mut().flush()?;
+    }
+    Ok(())
+}
+
 impl App {
+    fn new(mode: Mode) -> Self {
+        App {
+            mode,
+            offline: None,
+            focus: Focus::Groups,
+            group: 0,
+            entry: 0,
+            suggestion: 0,
+            overlay: Overlay::None,
+            flash: None,
+            home: std::env::var("HOME").unwrap_or_default(),
+            started: Instant::now(),
+            scrolling: std::cell::Cell::new(false),
+        }
+    }
+
     fn clamp(&mut self, view: &View) {
         self.group = self.group.min(view.groups.len().saturating_sub(1));
         let entries = view.groups.get(self.group).map_or(0, |g| g.entries.len());
@@ -1138,7 +1180,44 @@ fn draw_confirm(f: &mut Frame, msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARQUEE_PAUSE_FRAMES as PAUSE, marquee, tilde, wrap_words};
+    use ratatui::{
+        Terminal,
+        backend::{Backend, TestBackend},
+        buffer,
+    };
+
+    use super::{
+        App, MARQUEE_PAUSE_FRAMES as PAUSE, Mode, View, marquee, paint, tilde, wrap_words,
+    };
+
+    #[test]
+    fn full_repaint_heals_a_screen_the_terminal_damaged() {
+        let app = App::new(Mode::Owner);
+        let view = View {
+            cpu: Some(12.0),
+            // Double-width characters must survive a rewrite of every cell.
+            toast: Some("max 日本 → 2".into()),
+            ..View::default()
+        };
+        let mut term = Terminal::new(TestBackend::new(77, 38)).unwrap();
+        paint(&mut term, &app, &view, true).unwrap();
+        let intact = term.backend().buffer().clone();
+
+        // The terminal drops everything and other output lands on top, unknown to ratatui.
+        term.backend_mut().clear().unwrap();
+        let stray = buffer::Cell::new("X");
+        let damage = [(3, 12, &stray), (40, 20, &stray)];
+        term.backend_mut().draw(damage.into_iter()).unwrap();
+
+        paint(&mut term, &app, &view, false).unwrap();
+        assert_ne!(
+            *term.backend().buffer(),
+            intact,
+            "a normal frame leaves the damage"
+        );
+        paint(&mut term, &app, &view, true).unwrap();
+        assert_eq!(*term.backend().buffer(), intact);
+    }
 
     #[test]
     fn wraps_on_word_boundaries_within_width() {
