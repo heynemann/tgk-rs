@@ -58,3 +58,26 @@ jobs:
           git add Formula/tgk.rb
           git diff --cached --quiet || git commit -m "tgk ${VERSION}"
           git push
+
+  # dist uploads dist-manifest.json as an artifact and lists the artifacts right after
+  # to attach them to the release; GitHub sometimes doesn't list it yet, and the release
+  # goes out without it. By the time the formula is done it's listed.
+  manifest:
+    needs: formula
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PLAN: ${{ inputs.plan }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-dist-manifest
+      - name: Attach dist-manifest.json to release
+        run: |
+          tag=$(jq -r .announcement_tag <<<"$PLAN")
+          test "$(jq -r .announcement_tag dist-manifest.json)" = "$tag"
+          gh release upload "$tag" dist-manifest.json --clobber
