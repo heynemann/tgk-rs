@@ -127,6 +127,7 @@ In the selected `e2e-chrome` row, **MAX 2**, **RUN 2** and **WAIT 2** mean both 
 | `Tab` or `←` `→` | Switch between groups and entries |
 | `+` `-` | Raise or lower the selected group's limit (`0` pauses it) |
 | `r` | Set the group's maximum runtime |
+| `p` | Pin or unpin the group's limit, so tgk never suggests changing it |
 | `x` | Remove a waiting entry or stop a running one, with confirmation |
 | `[` `]` | Move a waiting entry up or down |
 | `a` `d` `n` | Accept, dismiss or skip to the next suggestion |
@@ -230,6 +231,7 @@ Use `tgk config set <key> <value>`. Setting a limit creates the group if it does
 | --- | --- | --- |
 | `group.<name>.max` | `1` | Concurrent runs allowed; `0` pauses new starts |
 | `group.<name>.max_runtime` | `none` | Time a command can run before it's stopped |
+| `group.<name>.pinned` | `false` | `true` if the limit is deliberate, such as 1 for benchmarks: tgk never suggests changing it |
 | `server.kick_grace` | `10s` | Time between SIGTERM and SIGKILL for kicks and timeouts |
 | `server.reclaim_window` | `30s` | Time for a client to reclaim its entry after a server restart |
 | `cli.retry_window` | `5m` | How long a client tries to reconnect |

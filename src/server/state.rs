@@ -141,6 +141,8 @@ pub struct Group {
     pub last_used_ms: u64,
     pub waiting: Vec<String>,
     pub hist: HistStats,
+    /// The limit is deliberate: never suggest changing it.
+    pub pinned: bool,
 }
 
 impl Group {
@@ -158,6 +160,7 @@ impl Group {
 enum GroupChange {
     Max(u32),
     Runtime(Option<u64>),
+    Pinned(bool),
 }
 
 pub struct SysSample {
@@ -213,7 +216,8 @@ fn bad_group(name: &str) -> String {
 
 fn unknown_key(key: &str) -> String {
     format!(
-        "unknown config key `{key}`; valid: {}, group.<name>.max, group.<name>.max_runtime",
+        "unknown config key `{key}`; valid: {}, group.<name>.max, group.<name>.max_runtime, \
+         group.<name>.pinned",
         SETTINGS.map(|(k, _)| k).join(", ")
     )
 }
@@ -283,8 +287,9 @@ impl State {
             }
         }
         for g in db_ok(headless, st.db.groups()).unwrap_or_default() {
-            st.groups
-                .insert(g.name, Group::new(g.max, g.max_runtime_ms, g.last_used_ms));
+            let mut group = Group::new(g.max, g.max_runtime_ms, g.last_used_ms);
+            group.pinned = g.pinned;
+            st.groups.insert(g.name, group);
         }
         st.restore_entries(now);
         if let Some(n) = db_ok(headless, st.db.backfill()).filter(|n| *n > 0) {
@@ -363,6 +368,7 @@ impl State {
             max: g.max,
             max_runtime_ms: g.max_runtime_ms,
             last_used_ms: g.last_used_ms,
+            pinned: g.pinned,
         };
         db_ok(self.headless, self.db.upsert_group(&row));
     }
@@ -727,6 +733,10 @@ impl State {
                     key: format!("group.{name}.max_runtime"),
                     value: fmt_runtime(g.max_runtime_ms),
                 },
+                ConfigItem {
+                    key: format!("group.{name}.pinned"),
+                    value: g.pinned.to_string(),
+                },
             ]
         });
         server.chain(groups).collect()
@@ -757,6 +767,11 @@ impl State {
                     "none" | "0" => None,
                     v => Some(parse_duration(v)?),
                 }),
+                "pinned" => GroupChange::Pinned(
+                    value
+                        .parse()
+                        .map_err(|_| format!("`{value}` is not `true` or `false`"))?,
+                ),
                 _ => return Err(unknown_key(key)),
             };
             self.change_group(name, change)?
@@ -797,8 +812,17 @@ impl State {
                 fmt_runtime(std::mem::replace(&mut g.max_runtime_ms, rt)),
                 fmt_runtime(rt),
             ),
+            GroupChange::Pinned(pinned) => (
+                std::mem::replace(&mut g.pinned, pinned).to_string(),
+                pinned.to_string(),
+            ),
         };
         self.persist_group(name);
+        if matches!(change, GroupChange::Pinned(true))
+            && let Some(e) = self.shadow.forget(name)
+        {
+            self.record_shadow(now_ms(), &e);
+        }
         Ok((old, new))
     }
 
@@ -955,6 +979,7 @@ impl State {
         let live: Vec<LiveGroup> = self
             .groups
             .iter()
+            .filter(|(_, g)| !g.pinned)
             .map(|(name, g)| {
                 let running = self
                     .entries
@@ -973,7 +998,7 @@ impl State {
         let due: Vec<(&String, u32)> = self
             .groups
             .iter()
-            .filter(|(name, _)| self.shadow.due(name, now))
+            .filter(|(name, g)| !g.pinned && self.shadow.due(name, now))
             .map(|(name, g)| (name, g.max))
             .collect();
         if !due.is_empty() {
@@ -996,10 +1021,14 @@ impl State {
             events.extend(self.shadow.evaluate(&inputs, self.total_mem, now));
         }
         for e in events {
-            let summary = e.proposal.summary(&e.group);
-            self.log(&format!("shadow {}: {summary}", e.transition));
-            db_ok(self.headless, self.db.insert_shadow(now, &e, &summary));
+            self.record_shadow(now, &e);
         }
+    }
+
+    fn record_shadow(&self, now: u64, e: &advisor::Event) {
+        let summary = e.proposal.summary(&e.group);
+        self.log(&format!("shadow {}: {summary}", e.transition));
+        db_ok(self.headless, self.db.insert_shadow(now, e, &summary));
     }
 
     fn live_pressure(&self, now: u64) -> LivePressure {
@@ -1089,6 +1118,7 @@ impl State {
             name: name.to_string(),
             max: g.max,
             max_runtime_ms: g.max_runtime_ms,
+            pinned: g.pinned,
             running: running.len(),
             waiting: g.waiting.len(),
             longest_wait_ms: entries
@@ -1124,12 +1154,13 @@ mod tests {
         util::now_ms,
     };
 
-    /// Kinds the shadow advisor suggests over 2 h for a group whose 20 runs, each queued
-    /// for ten minutes at max 1, all ended about `age_ms` ago.
-    fn shadow_kinds_for_runs_aged(age_ms: u64) -> Vec<String> {
+    const HOUR: u64 = 3_600_000;
+
+    /// A server with one group at max 1 whose 20 runs, each queued for ten minutes, all
+    /// ended about `age_ms` ago: worth a trial increase if the runs still count.
+    fn state_with_queued_runs(dir: &tempfile::TempDir, age_ms: u64) -> State {
         const MIN: u64 = 60_000;
         const GIB: u64 = 1 << 30;
-        let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = now_ms();
         db.upsert_group(&GroupRow {
@@ -1137,6 +1168,7 @@ mod tests {
             max: 1,
             max_runtime_ms: None,
             last_used_ms: now,
+            pinned: false,
         })
         .unwrap();
         for i in 0..20 {
@@ -1169,18 +1201,68 @@ mod tests {
         }
         let mut st = State::load(db, false);
         st.total_mem = 47 * GIB;
-        for hour in 0..=2 {
-            st.shadow_tick(now + hour * 60 * MIN);
-        }
+        st
+    }
+
+    /// Shadow log, oldest first, as `event kind`.
+    fn shadow_events(st: &State) -> Vec<String> {
         let log = st.shadow_log(10).unwrap();
-        log.into_iter().map(|e| e.kind).collect()
+        log.into_iter()
+            .rev()
+            .map(|e| format!("{} {}", e.event, e.kind))
+            .collect()
+    }
+
+    fn tick_hours(st: &mut State, hours: std::ops::RangeInclusive<u64>) {
+        let now = now_ms();
+        for hour in hours {
+            st.shadow_tick(now + hour * HOUR);
+        }
+    }
+
+    #[test]
+    fn pinned_groups_get_no_suggestions_and_drop_the_pending_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state_with_queued_runs(&dir, HOUR);
+        st.config_set("test", "group.g.pinned", "true").unwrap();
+        tick_hours(&mut st, 0..=4);
+        assert_eq!(shadow_events(&st), [""; 0]);
+
+        st.config_set("test", "group.g.pinned", "false").unwrap();
+        tick_hours(&mut st, 5..=7);
+        assert_eq!(shadow_events(&st), ["suggest trial"]);
+
+        st.config_set("test", "group.g.pinned", "true").unwrap();
+        tick_hours(&mut st, 8..=12);
+        // Pinning logs at the real time, before the simulated ticks.
+        assert_eq!(shadow_events(&st), ["obsolete trial", "suggest trial"]);
+    }
+
+    #[test]
+    fn pin_survives_a_restart_and_rejects_other_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state_with_queued_runs(&dir, HOUR);
+        assert_eq!(st.config_get("group.g.pinned").unwrap(), "false");
+        st.config_set("test", "group.g.pinned", "true").unwrap();
+        assert!(st.config_set("test", "group.g.pinned", "maybe").is_err());
+        drop(st);
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let st = State::load(db, false);
+        assert_eq!(st.config_get("group.g.pinned").unwrap(), "true");
+        assert_eq!(st.config_get("group.g.max").unwrap(), "1");
     }
 
     #[test]
     fn shadow_advisor_only_looks_back_seven_days() {
-        const DAY: u64 = 86_400_000;
-        assert_eq!(shadow_kinds_for_runs_aged(6 * DAY), ["trial"]);
-        assert_eq!(shadow_kinds_for_runs_aged(7 * DAY + 60_000), [""; 0]);
+        for (age, expected) in [
+            (6 * 24 * HOUR, &["suggest trial"][..]),
+            (7 * 24 * HOUR + 60_000, &[]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut st = state_with_queued_runs(&dir, age);
+            tick_hours(&mut st, 0..=2);
+            assert_eq!(shadow_events(&st), expected);
+        }
     }
 
     #[test]

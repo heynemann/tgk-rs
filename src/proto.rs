@@ -157,6 +157,9 @@ pub struct GroupStatus {
     pub name: String,
     pub max: u32,
     pub max_runtime_ms: Option<u64>,
+    /// Never suggest changing `max`; absent from older servers.
+    #[serde(default)]
+    pub pinned: bool,
     pub running: usize,
     pub waiting: usize,
     pub longest_wait_ms: Option<u64>,

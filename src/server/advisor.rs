@@ -645,7 +645,8 @@ pub fn flap_suppressed(changes: &[MaxChange], now: u64) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
     pub group: String,
-    /// `suggest`, `expire` (evidence gone for `EXPIRE_MS`) or `obsolete` (max changed).
+    /// `suggest`, `expire` (evidence gone for `EXPIRE_MS`) or `obsolete` (max changed or
+    /// group pinned).
     pub transition: &'static str,
     pub proposal: Proposal,
 }
@@ -736,6 +737,13 @@ impl Shadow {
             .entry(group.to_string())
             .or_default()
             .finished_since_eval += 1;
+    }
+
+    /// Drops everything about a group that was just pinned; reports its pending
+    /// suggestion as obsolete.
+    pub fn forget(&mut self, group: &str) -> Option<Event> {
+        let active = self.groups.remove(group)?.active?;
+        Some(event(group, "obsolete", active.proposal))
     }
 
     pub fn due(&self, group: &str, now: u64) -> bool {

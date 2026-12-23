@@ -438,6 +438,7 @@ impl App {
             KeyCode::Char('+' | '=') => self.adjust_max(remote, view, 1),
             KeyCode::Char('-') => self.adjust_max(remote, view, -1),
             KeyCode::Char('r') => self.edit_runtime(view),
+            KeyCode::Char('p') => self.toggle_pin(remote, view),
             KeyCode::Char('x') => self.confirm_kick(view),
             KeyCode::Char('[') => self.move_selected(remote, view, -1),
             KeyCode::Char(']') => self.move_selected(remote, view, 1),
@@ -502,6 +503,18 @@ impl App {
         if let Err(e) = remote.act(&Req::ConfigSet {
             key,
             value: new.to_string(),
+        }) {
+            self.flash(Err(e));
+        }
+    }
+
+    fn toggle_pin(&mut self, remote: &mut Remote, view: &View) {
+        let Some(g) = self.selected_group(view) else {
+            return;
+        };
+        if let Err(e) = remote.act(&Req::ConfigSet {
+            key: format!("group.{}.pinned", g.name),
+            value: (!g.pinned).to_string(),
         }) {
             self.flash(Err(e));
         }
@@ -689,6 +702,11 @@ fn draw_groups(f: &mut Frame, app: &App, view: &View, area: Rect) {
     let rows = view.groups.iter().map(|g| {
         let max = if g.max == 0 {
             Cell::from("PAUSED").fg(WARN)
+        } else if g.pinned {
+            Cell::from(Line::from(vec![
+                Span::raw(g.max.to_string()),
+                Span::raw(" pin").fg(MUTED),
+            ]))
         } else {
             Cell::from(g.max.to_string())
         };
@@ -1010,6 +1028,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ("tab", "pane"),
         ("+/-", "max"),
         ("r", "runtime"),
+        ("p", "pin"),
         ("x", "kick"),
         ("[ ]", "move"),
         ("s", "settings"),
@@ -1063,6 +1082,7 @@ fn draw_help(f: &mut Frame) {
         ("tab, ←/→", "switch between groups and entries"),
         ("+ / -", "raise / lower selected group's max (0 = paused)"),
         ("r", "set selected group's max runtime"),
+        ("p", "pin / unpin max (pinned: no suggestions for it)"),
         ("x", "kick selected entry (asks first)"),
         ("[ / ]", "move selected waiting entry up / down"),
         ("a / d / n", "accept / dismiss / next suggestion"),

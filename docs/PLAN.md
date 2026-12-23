@@ -98,6 +98,7 @@ All settings are changed through a server call; the TUI uses the same keys.
 | --- | --- | --- |
 | `group.<g>.max` | 1 | 0 = paused |
 | `group.<g>.max_runtime` | none | duration, `none` disables |
+| `group.<g>.pinned` | false | `true` when `max` is deliberate: no suggestions |
 | `server.reclaim_window` | 30s | orphan hold time after restart |
 | `cli.retry_window` | 5m | sent to CLIs at hello |
 | `server.kick_grace` | 10s | SIGTERM → SIGKILL |
@@ -121,7 +122,7 @@ Future, not v1: `~/.config/tgk/config.yaml` seeding defaults when the DB is empt
 
 ## Persistence (SQLite)
 
-- `groups(name, max, max_runtime_ms, last_used_ms)`
+- `groups(name, max, max_runtime_ms, last_used_ms, pinned)`
 - `settings(key, value)`
 - `entries(id, grp, seq, command, cwd, cli_pid, child_pid, state, enqueued_ms, started_ms)` (live queue)
 - `history(id, grp, command, cwd, enqueued_ms, started_ms, ended_ms, exit_code, outcome, avg_cpu, max_rss)`

@@ -6,7 +6,7 @@ Every command talks to the running server and accepts `--json` (one JSON object 
 
 ```json
 {"groups": [{
-  "name": "e2e-chrome", "max": 2, "max_runtime_ms": null,
+  "name": "e2e-chrome", "max": 2, "max_runtime_ms": null, "pinned": false,
   "running": 2, "waiting": 1,
   "longest_wait_ms": 41000, "longest_run_ms": 182000,
   "avg_cpu": 180.0, "avg_rss": 1288490188, "timeouts": 0,
@@ -30,6 +30,7 @@ Every command talks to the running server and accepts `--json` (one JSON object 
 | --- | --- | --- |
 | `group.<name>.max` | `1` | whole number; `0` pauses the group |
 | `group.<name>.max_runtime` | `none` | duration, or `none` |
+| `group.<name>.pinned` | `false` | `true` or `false`; a pinned group gets no suggestions |
 | `server.kick_grace` | `10s` | SIGTERM to SIGKILL delay for kicks and timeouts |
 | `server.reclaim_window` | `30s` | how long restored entries wait for their CLI after a restart |
 | `cli.retry_window` | `5m` | how long a CLI keeps retrying a vanished server |

@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 ";
 
-/// Per-run columns added after the first release; `migrate` adds any that are missing.
+/// Columns added after the first release; `migrate` adds any that are missing.
+const GROUP_COLUMNS: [(&str, &str); 1] = [("pinned", "INTEGER NOT NULL DEFAULT 0")];
 const HISTORY_COLUMNS: [(&str, &str); 13] = [
     ("job_key", "TEXT"),
     ("limit_at_start", "INTEGER"),
@@ -93,6 +94,7 @@ pub struct GroupRow {
     pub max: u32,
     pub max_runtime_ms: Option<u64>,
     pub last_used_ms: u64,
+    pub pinned: bool,
 }
 
 pub struct EntryRow {
@@ -192,15 +194,20 @@ impl Db {
     }
 
     fn migrate(&self) -> rusqlite::Result<()> {
+        self.add_columns("groups", &GROUP_COLUMNS)?;
+        self.add_columns("history", &HISTORY_COLUMNS)
+    }
+
+    fn add_columns(&self, table: &str, columns: &[(&str, &str)]) -> rusqlite::Result<()> {
         let have: Vec<String> = self
             .0
-            .prepare("SELECT name FROM pragma_table_info('history')")?
-            .query_map([], |r| r.get(0))?
+            .prepare("SELECT name FROM pragma_table_info(?1)")?
+            .query_map([table], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        for (name, ty) in HISTORY_COLUMNS {
+        for (name, ty) in columns {
             if !have.iter().any(|h| h == name) {
                 self.0
-                    .execute_batch(&format!("ALTER TABLE history ADD COLUMN {name} {ty}"))?;
+                    .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {ty}"))?;
             }
         }
         Ok(())
@@ -436,13 +443,14 @@ impl Db {
     pub fn groups(&self) -> rusqlite::Result<Vec<GroupRow>> {
         let mut st = self
             .0
-            .prepare("SELECT name, max, max_runtime_ms, last_used_ms FROM groups")?;
+            .prepare("SELECT name, max, max_runtime_ms, last_used_ms, pinned FROM groups")?;
         st.query_map([], |r| {
             Ok(GroupRow {
                 name: r.get(0)?,
                 max: r.get(1)?,
                 max_runtime_ms: r.get(2)?,
                 last_used_ms: r.get(3)?,
+                pinned: r.get(4)?,
             })
         })?
         .collect()
@@ -451,11 +459,11 @@ impl Db {
     pub fn upsert_group(&self, g: &GroupRow) -> rusqlite::Result<()> {
         self.0
             .execute(
-                "INSERT INTO groups (name, max, max_runtime_ms, last_used_ms)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO groups (name, max, max_runtime_ms, last_used_ms, pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (name) DO UPDATE
-                 SET max = ?2, max_runtime_ms = ?3, last_used_ms = ?4",
-                params![g.name, g.max, g.max_runtime_ms, g.last_used_ms],
+                 SET max = ?2, max_runtime_ms = ?3, last_used_ms = ?4, pinned = ?5",
+                params![g.name, g.max, g.max_runtime_ms, g.last_used_ms, g.pinned],
             )
             .map(drop)
     }

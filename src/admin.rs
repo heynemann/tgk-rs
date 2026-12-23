@@ -116,6 +116,9 @@ fn print_status(groups: &[GroupStatus]) {
         if let Some(rt) = g.max_runtime_ms {
             println!("  max runtime {}", fmt_duration(rt));
         }
+        if g.pinned {
+            println!("  pinned: tgk won't suggest changing its max");
+        }
         for e in &g.entries {
             let state = match (e.running, e.position) {
                 (true, _) => format!("running {}", opt(e.run_ms, fmt_elapsed)),
