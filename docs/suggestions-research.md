@@ -363,10 +363,14 @@ recorded history (the harness behind §1.2/§1.4, ported to a Rust test fixture)
    is RFC 7196's "calculate but do not damp". Events go to the server log and the
    `shadow` table; `tgk suggestions shadow` lists them. Differences from §5.3–§5.4,
    all because nothing in shadow mode is accepted or dismissed:
-   - *Memory envelope:* one more run fits if P90 of the system memory peak
-     (`sys_mem_peak`) of runs at the limit plus `req` stays under 0.85 × RAM. The
+   - *Memory envelope:* one more run fits if P90 of (system memory peak of a run at the
+     limit + peak of any run of the group), over all pairs, stays under 0.85 × RAM. The
      measured system peak already contains the baseline, Docker, the IDE and other
-     groups, so it replaces `0.67 × RAM − baseline − P90(other tgk memory)`.
+     groups, so it replaces `0.67 × RAM − baseline − P90(other tgk memory)`. Up to 0.4.0
+     it added two high percentiles instead (P90 + 1.15 × P90), as if every run were a big
+     one. Backtest on docker-integration, predicting two at once from 131 runs at max 1:
+     48 GiB with the old sum, P50 21.6 / P90 36.1 GiB with the mix, and P50 21.0 / P90
+     27.7 / max 34.8 GiB measured over 125 overlapping runs.
    - *Dismiss memory* is driven by expiry: an ignored suggestion that expires backs
      its direction off 1 d → 3 d → 7 d unless the evidence doubles or `max` changes.
    - *Direction lock* is the settle rule (≥ 10 runs at a new `max`, capped at 7 d);

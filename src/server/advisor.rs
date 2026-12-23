@@ -28,12 +28,13 @@ const SAFETY_GAP_MS: u64 = DAY_MS;
 const MIN_WAIT_MIN_PER_DAY: f64 = 10.0;
 const MIN_BINDING: f64 = 0.20;
 const MEM_BUDGET: f64 = 0.85;
-const REQ_MARGIN: f64 = 1.15;
 const OOM_BUMP: f64 = 1.2;
 /// Share of RAM in use above which an OOM kill counts as the machine running out.
 const OOM_SYS_MEM: f64 = 0.90;
 const MIN_PEAKS: usize = 5;
-const MIN_AT_LIMIT: usize = 3;
+const MIN_AT_LIMIT: usize = 10;
+/// Quantiles kept of each side of a memory projection, which adds up every pair.
+const MIX_POINTS: usize = 200;
 const MIN_BAND: usize = 5;
 const MIN_JOB_RUNS: usize = 3;
 const MAX_FIT_POINTS: usize = 300;
@@ -157,6 +158,9 @@ pub struct Evidence {
     pub req_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_peak_bytes: Option<u64>,
+    /// What one run in a hundred would reach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected_worst_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_bytes: Option<u64>,
     /// Theil–Sen slope of job-normalized log run time per extra same-group run, with
@@ -228,10 +232,15 @@ impl Proposal {
                 .unwrap_or_default();
             why.push(format!("queues {w:.0} min/day{bind}"));
         }
-        if let (Some(p), Some(b)) = (e.projected_peak_bytes, e.budget_bytes) {
+        if let (Some(p), Some(w), Some(b)) = (
+            e.projected_peak_bytes,
+            e.projected_worst_bytes,
+            e.budget_bytes,
+        ) {
             why.push(format!(
-                "one more run projects {} of {} budget",
+                "one more run projects {} ({} for 1 run in 100) of {} budget",
                 gib(p),
+                gib(w),
                 gib(b)
             ));
         }
@@ -299,6 +308,18 @@ fn as_u64(x: f64) -> u64 {
 )]
 fn as_index(x: f64) -> usize {
     x.max(0.0) as usize
+}
+
+/// Up to `MIX_POINTS` evenly spaced quantiles of an unsorted sample.
+fn thin(mut values: Vec<f64>) -> Vec<f64> {
+    if values.len() <= MIX_POINTS {
+        return values;
+    }
+    values.sort_by(f64::total_cmp);
+    let last = values.len() - 1;
+    (0..MIX_POINTS)
+        .map(|i| values[i * last / (MIX_POINTS - 1)])
+        .collect()
 }
 
 /// Nearest-rank percentile of an unsorted sample.
@@ -553,24 +574,25 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
         return Verdict::Hold("memory pressure seen in the lookback");
     }
 
-    // Memory envelope: measured system peak at the limit plus one more run.
-    let mut peaks: Vec<f64> = g
-        .runs
-        .iter()
-        .filter_map(|r| r.max_rss)
-        .map(as_f64)
-        .collect();
-    if peaks.len() < MIN_PEAKS {
-        return Verdict::Hold("too few runs to size memory");
-    }
+    // Memory envelope: every measured system peak at the limit, plus every run's own
+    // peak. Adding up the actual mix rather than two high percentiles matters when a few
+    // runs are far bigger than the rest: those rarely meet.
     let bump = if g.runs.iter().any(|r| r.oom(total_mem)) {
         OOM_BUMP
     } else {
         1.0
     };
-    let req = percentile(&mut peaks, 0.9).unwrap_or(0.0) * REQ_MARGIN * bump;
-    ev.req_bytes = Some(as_u64(req));
-    let mut at_limit: Vec<f64> = at_m
+    let mut peaks: Vec<f64> = g
+        .runs
+        .iter()
+        .filter_map(|r| r.max_rss)
+        .map(|rss| as_f64(rss) * bump)
+        .collect();
+    if peaks.len() < MIN_PEAKS {
+        return Verdict::Hold("too few runs to size memory");
+    }
+    ev.req_bytes = percentile(&mut peaks, 0.9).map(as_u64);
+    let at_limit: Vec<f64> = at_m
         .iter()
         .filter(|r| r.grp_conc.is_some_and(|c| c >= f64::from(m) - 0.5))
         .filter_map(|r| r.sys_mem_peak)
@@ -579,9 +601,15 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
     if at_limit.len() < MIN_AT_LIMIT {
         return Verdict::Hold("too few runs at the limit to size memory");
     }
-    let projected = percentile(&mut at_limit, 0.9).unwrap_or(0.0) + req;
+    let peaks = thin(peaks);
+    let mut sums: Vec<f64> = thin(at_limit)
+        .iter()
+        .flat_map(|sys| peaks.iter().map(move |run| sys + run))
+        .collect();
+    let projected = percentile(&mut sums, 0.9).unwrap_or(0.0);
     let budget = as_f64(total_mem) * MEM_BUDGET;
     ev.projected_peak_bytes = Some(as_u64(projected));
+    ev.projected_worst_bytes = percentile(&mut sums, 0.99).map(as_u64);
     ev.budget_bytes = Some(as_u64(budget));
     if projected > budget {
         return propose(
@@ -994,6 +1022,31 @@ mod tests {
             r.sys_mem_peak = Some(30 * GIB);
         }
         assert_eq!(proposed(&verdict(1, &runs, &[])), (Kind::Note, 1, 1, false));
+    }
+
+    #[test]
+    fn a_few_big_runs_do_not_make_a_group_memory_bound() {
+        // Like docker-integration on 2026-12-23: 2 GiB runs with an 18 GiB one now and
+        // then, on a system that peaks at 14 GiB, or 24 GiB one time in five.
+        let with_big = |every: usize| {
+            let mut runs = queued(1, 40);
+            for (i, r) in runs.iter_mut().enumerate() {
+                r.sys_mem_peak = Some(if i % 5 == 0 { 24 } else { 14 } * GIB);
+                if i % every == 0 {
+                    r.max_rss = Some(18 * GIB);
+                }
+            }
+            verdict(1, &runs, &[])
+        };
+        // Big in 15% of runs: a big one rarely meets a high peak, but it's reported.
+        let v = with_big(7);
+        assert_eq!(proposed(&v), (Kind::Trial, 1, 2, false));
+        let Verdict::Propose(p) = v else {
+            unreachable!("proposed() checked it")
+        };
+        assert_eq!(p.evidence.projected_peak_bytes, Some(32 * GIB));
+        assert_eq!(p.evidence.projected_worst_bytes, Some(42 * GIB));
+        assert_eq!(proposed(&with_big(1)), (Kind::Note, 1, 1, false));
     }
 
     #[test]
