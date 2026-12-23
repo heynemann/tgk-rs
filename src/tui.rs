@@ -22,6 +22,7 @@ use ratatui::{
 use crate::{
     conn::{Conn, no_server_message},
     proto::{AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, Req, Resp, Suggestion},
+    server::daemon,
     util::{fmt_bytes, fmt_duration, fmt_elapsed, now_ms},
 };
 
@@ -106,9 +107,21 @@ pub enum Mode {
     Attached,
 }
 
+/// How a dashboard ended.
+pub enum Exit {
+    /// Closed by the user; `serving` if this process is the server.
+    Quit { serving: bool },
+    /// The server was shut down and the user didn't want it back.
+    Stopped { goodbye: String },
+    /// Start the server again in this terminal.
+    Restart,
+}
+
 #[derive(Default)]
 struct Remote {
     conn: Option<Conn>,
+    /// Who shut the server down, if that's why the connection ended.
+    stopped_by: Option<String>,
 }
 
 impl Remote {
@@ -119,8 +132,19 @@ impl Remote {
                 .conn
                 .insert(Conn::open().map_err(|e| no_server_message(&e))?),
         };
-        let reply = conn.send(req).and_then(|()| conn.recv());
+        // A server that shut down since the last request said so before closing, so read
+        // even if sending fails.
+        let sent = conn.send(req);
+        let reply = match conn.recv() {
+            Ok(Some(resp @ Resp::ShuttingDown { .. })) => Ok(Some(resp)),
+            reply => sent.and(reply),
+        };
         match reply {
+            Ok(Some(Resp::ShuttingDown { by })) => {
+                self.conn = None;
+                self.stopped_by = Some(by);
+                Err("the server was shut down".into())
+            }
             Ok(Some(Resp::Error { message })) => Err(message),
             Ok(Some(resp)) => Ok(resp),
             Ok(None) => {
@@ -182,11 +206,19 @@ enum Action {
 enum Next {
     Stay,
     Quit,
+    Restart,
+}
+
+/// The server was shut down on request; the dashboard asks whether to start it again.
+struct Stopped {
+    by: String,
+    error: Option<String>,
 }
 
 struct App {
     mode: Mode,
     offline: Option<String>,
+    stopped: Option<Stopped>,
     focus: Focus,
     group: usize,
     entry: usize,
@@ -198,7 +230,7 @@ struct App {
     scrolling: std::cell::Cell<bool>,
 }
 
-pub fn run(mode: Mode) -> io::Result<()> {
+pub fn run(mode: Mode) -> io::Result<Exit> {
     let mut term = ratatui::init();
     let mut remote = Remote::default();
     let mut view = View::default();
@@ -210,9 +242,9 @@ pub fn run(mode: Mode) -> io::Result<()> {
             match remote.dashboard() {
                 Ok(fresh) => {
                     view = fresh;
-                    app.offline = None;
+                    app.on_connected();
                 }
-                Err(e) => app.offline = Some(e),
+                Err(e) => app.on_offline(e, remote.stopped_by.take()),
             }
             fetched = Some(Instant::now());
         }
@@ -234,8 +266,11 @@ pub fn run(mode: Mode) -> io::Result<()> {
         }
         match event::read()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                if app.on_key(key, &mut remote, &view) == Next::Quit {
-                    return Ok(());
+                match app.on_key(key, &mut remote, &view) {
+                    Next::Stay => {}
+                    Next::Quit => return Ok(app.exit(&view)),
+                    Next::Restart if app.mode == Mode::Owner => return Ok(Exit::Restart),
+                    Next::Restart => app.restart_in_background(),
                 }
                 fetched = None;
             }
@@ -279,6 +314,7 @@ impl App {
         App {
             mode,
             offline: None,
+            stopped: None,
             focus: Focus::Groups,
             group: 0,
             entry: 0,
@@ -288,6 +324,50 @@ impl App {
             home: std::env::var("HOME").unwrap_or_default(),
             started: Instant::now(),
             scrolling: std::cell::Cell::new(false),
+        }
+    }
+
+    fn on_connected(&mut self) {
+        self.offline = None;
+        if self.stopped.take().is_some() {
+            // Someone started another server; this process no longer runs one.
+            self.mode = Mode::Attached;
+            self.flash(Ok("the server is back".into()));
+        }
+    }
+
+    fn on_offline(&mut self, error: String, stopped_by: Option<String>) {
+        if let Some(by) = stopped_by {
+            self.stopped = Some(Stopped { by, error: None });
+            self.overlay = Overlay::None;
+        }
+        self.offline = self.stopped.is_none().then_some(error);
+    }
+
+    fn restart_in_background(&mut self) {
+        if let (Err(e), Some(stopped)) = (daemon::start(), &mut self.stopped) {
+            stopped.error = Some(e.to_string());
+        }
+    }
+
+    fn exit(&self, view: &View) -> Exit {
+        let Some(stopped) = &self.stopped else {
+            return Exit::Quit {
+                serving: self.mode == Mode::Owner,
+            };
+        };
+        let running: usize = view.groups.iter().map(|g| g.running).sum();
+        let by = tilde(&stopped.by, &self.home);
+        let kept = if running > 0 {
+            format!("  Running commands keep going without it ({running}).\n")
+        } else {
+            String::new()
+        };
+        Exit::Stopped {
+            goodbye: format!(
+                "The tgk server was stopped by {by}. Goodbye!\n\n{kept}  Start it again with \
+                 `tgk server --daemon` (in the background) or `tgk server` (right here)."
+            ),
         }
     }
 
@@ -323,6 +403,13 @@ impl App {
     fn on_key(&mut self, key: KeyEvent, remote: &mut Remote, view: &View) -> Next {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Next::Quit;
+        }
+        if self.stopped.is_some() {
+            return match key.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => Next::Restart,
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => Next::Quit,
+                _ => Next::Stay,
+            };
         }
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::None => return self.on_dashboard_key(key, remote, view),
@@ -638,6 +725,10 @@ fn draw(f: &mut Frame, app: &App, view: &View) {
     draw_system(f, view, system_area);
     draw_suggestions(f, app, view, suggestions_area);
     draw_footer(f, app, footer);
+    if let Some(stopped) = &app.stopped {
+        draw_stopped(f, app, stopped);
+        return;
+    }
     draw_toast(f, app, view, main);
     draw_overlay(f, app, view);
 }
@@ -1007,6 +1098,9 @@ fn draw_suggestions(f: &mut Frame, app: &App, view: &View, area: Rect) {
 }
 
 fn connection_badge(app: &App) -> Line<'static> {
+    if app.stopped.is_some() {
+        return Line::from(" ○ stopped ").fg(BAD).bold();
+    }
     let (text, color) = match (&app.offline, app.mode) {
         (Some(_), _) => (" ○ reconnecting ", BAD),
         (None, Mode::Owner) => (" ● serving ", OK),
@@ -1198,6 +1292,30 @@ fn draw_confirm(f: &mut Frame, msg: &str) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+fn draw_stopped(f: &mut Frame, app: &App, stopped: &Stopped) {
+    const WIDTH: u16 = 64;
+    let by = format!("It was shut down by {}.", tilde(&stopped.by, &app.home));
+    let restart = match app.mode {
+        Mode::Owner => "Restart it here?",
+        Mode::Attached => "Restart it in the background?",
+    };
+    let mut lines: Vec<Line> = wrap_words(&by, usize::from(WIDTH - 4))
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    if let Some(e) = &stopped.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!("error: {e}")).fg(BAD));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(restart).bold());
+    lines.push(Line::from("y restart · n close this dashboard").fg(ACCENT));
+    // Room for an error that wraps.
+    let height = u16_len(lines.len()) + 2 + if stopped.error.is_some() { 2 } else { 0 };
+    let inner = modal(f, "The tgk server stopped", WIDTH, height);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::{
@@ -1206,9 +1324,42 @@ mod tests {
         buffer,
     };
 
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
     use super::{
-        App, MARQUEE_PAUSE_FRAMES as PAUSE, Mode, View, marquee, paint, tilde, wrap_words,
+        App, Exit, MARQUEE_PAUSE_FRAMES as PAUSE, Mode, Next, Remote, View, marquee, paint, tilde,
+        wrap_words,
     };
+
+    #[test]
+    fn after_a_shutdown_the_dashboard_asks_and_follows_the_server() {
+        let view = View::default();
+        let mut remote = Remote::default();
+        let mut app = App::new(Mode::Owner);
+        let mut press = |app: &mut App, c| {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            app.on_key(key, &mut remote, &view)
+        };
+        app.on_offline("gone".into(), Some("pid 7 `tgk shutdown`".into()));
+        app.on_offline("still gone".into(), None);
+        assert!(
+            press(&mut app, '+') == Next::Stay,
+            "only y and n do anything"
+        );
+        assert!(press(&mut app, 'y') == Next::Restart);
+        assert!(press(&mut app, 'n') == Next::Quit);
+        let Exit::Stopped { goodbye } = app.exit(&view) else {
+            panic!("closing the prompt says goodbye")
+        };
+        assert!(goodbye.contains("pid 7 `tgk shutdown`"), "{goodbye}");
+
+        // Another server came up instead: quitting must not take its socket away.
+        app.on_connected();
+        assert!(matches!(app.exit(&view), Exit::Quit { serving: false }));
+        // Losing it without a shutdown is a reconnect, not a prompt.
+        app.on_offline("lost".into(), None);
+        assert!(app.stopped.is_none() && app.offline.is_some());
+    }
 
     #[test]
     fn full_repaint_heals_a_screen_the_terminal_damaged() {

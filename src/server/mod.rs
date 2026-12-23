@@ -1,4 +1,5 @@
 mod advisor;
+pub mod daemon;
 mod db;
 mod pressure;
 mod runstats;
@@ -8,29 +9,30 @@ mod state;
 use std::{
     io::IsTerminal,
     os::unix::{fs::PermissionsExt, process::CommandExt},
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use state::{NewEntry, State, Tx};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
+    task::JoinSet,
 };
 
 use crate::{
     paths,
     proto::{ConfigItem, PROTO, Req, Resp},
-    tui::{self, Mode},
+    tui::{self, Exit, Mode},
     util::now_ms,
 };
 
 pub type Shared = Arc<Mutex<State>>;
 
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
-const DAEMON_POLL: Duration = Duration::from_millis(50);
+/// How long a shutdown waits for dashboards and CLIs to be told.
+const SHUTDOWN_FLUSH: Duration = Duration::from_secs(1);
 
 pub fn main(headless: bool, daemon: bool) -> i32 {
     let headless =
@@ -43,8 +45,11 @@ pub fn main(headless: bool, daemon: bool) -> i32 {
             );
             Ok(())
         }
-        (true, false) => tui::run(Mode::Attached).map_err(anyhow::Error::from),
-        (false, _) if daemon => start_daemon(),
+        (true, false) => return leave(tui::run(Mode::Attached)),
+        (false, _) if daemon => daemon::start().map(|message| {
+            println!("tgk: {message}");
+            println!("Open its dashboard with `tgk server`; stop it with `tgk shutdown`.");
+        }),
         (false, _) => run(headless),
     };
     match result {
@@ -56,47 +61,33 @@ pub fn main(headless: bool, daemon: bool) -> i32 {
     }
 }
 
-fn server_running() -> bool {
+pub fn server_running() -> bool {
     std::os::unix::net::UnixStream::connect(paths::socket_path()).is_ok()
 }
 
-fn start_daemon() -> anyhow::Result<()> {
-    let dir = paths::state_dir();
-    paths::ensure_private_dir(&dir)?;
-    let log_path = dir.join("server.log");
-    let log = std::fs::File::create(&log_path)?;
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["server", "--headless"])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    // SAFETY: setsid is async-signal-safe and takes no pointers.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn()?;
-    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
-    while !server_running() {
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!(
-                "server exited during startup ({status}); see {}",
-                log_path.display()
-            );
+/// Ends the process after a dashboard closed; the terminal is already restored.
+fn leave(exit: std::io::Result<Exit>) -> i32 {
+    match exit {
+        Ok(Exit::Quit { serving }) => {
+            if serving {
+                let _ = std::fs::remove_file(paths::socket_path());
+            }
+            0
         }
-        if Instant::now() > deadline {
-            anyhow::bail!("server did not start within 5s; see {}", log_path.display());
+        Ok(Exit::Stopped { goodbye }) => {
+            println!("{goodbye}");
+            0
         }
-        std::thread::sleep(DAEMON_POLL);
+        Ok(Exit::Restart) => {
+            let e = Command::new(daemon::program()).arg("server").exec();
+            eprintln!("tgk server: cannot restart: {e}");
+            125
+        }
+        Err(e) => {
+            eprintln!("tgk server: {e}");
+            125
+        }
     }
-    println!(
-        "tgk: server started in the background (pid {}, log {})",
-        child.id(),
-        log_path.display()
-    );
-    Ok(())
 }
 
 fn run(headless: bool) -> anyhow::Result<()> {
@@ -120,43 +111,59 @@ fn run(headless: bool) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async move {
+    let (dashboard, shut_down) = rt.block_on(async move {
         let listener = UnixListener::bind(&sock)?;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
-        if headless {
+        let dashboard = if headless {
             eprintln!(
                 "tgk: listening on {} (db {})",
                 sock.display(),
                 db_path.display()
             );
+            None
         } else {
-            let sock = sock.clone();
-            std::thread::spawn(move || {
-                let res = tui::run(Mode::Owner);
-                let _ = std::fs::remove_file(&sock);
-                if let Err(e) = res {
-                    eprintln!("tgk server: {e}");
-                    std::process::exit(125);
-                }
-                std::process::exit(0);
-            });
-        }
+            Some(std::thread::spawn(|| {
+                std::process::exit(leave(tui::run(Mode::Owner)));
+            }))
+        };
         tokio::spawn(housekeeping(st.clone()));
         tokio::spawn(sampling(st.clone()));
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        loop {
+        let mut stop = st.lock().unwrap().stop.subscribe();
+        let mut conns = JoinSet::new();
+        let shut_down = loop {
             tokio::select! {
                  accepted = listener.accept() => match accepted {
-                      Ok((stream, _)) => { tokio::spawn(handle(stream, st.clone())); }
+                      Ok((stream, _)) => {
+                          conns.spawn(handle(stream, st.clone(), stop.clone()));
+                      }
                       Err(e) => st.lock().unwrap().log(&format!("accept failed: {e}")),
                  },
-                 _ = tokio::signal::ctrl_c() => break,
-                 _ = term.recv() => break,
+                 Some(_) = conns.join_next() => {}
+                 _ = stop.changed() => break true,
+                 _ = tokio::signal::ctrl_c() => break false,
+                 _ = term.recv() => break false,
             }
-        }
+        };
+        drop(listener);
         let _ = std::fs::remove_file(&sock);
-        anyhow::Ok(())
-    })
+        if shut_down {
+            let told = async { while conns.join_next().await.is_some() {} };
+            let _ = tokio::time::timeout(SHUTDOWN_FLUSH, told).await;
+        }
+        anyhow::Ok((dashboard, shut_down))
+    })?;
+    // Stops every task and closes the database before a dashboard may restart the server.
+    drop(rt);
+    match dashboard {
+        // It asks whether to restart, and ends the process.
+        Some(thread) if shut_down => {
+            let _ = thread.join();
+        }
+        Some(_) => ratatui::restore(),
+        None => {}
+    }
+    Ok(())
 }
 
 async fn housekeeping(st: Shared) {
@@ -204,7 +211,7 @@ impl Peer {
     }
 }
 
-async fn handle(stream: UnixStream, st: Shared) {
+async fn handle(stream: UnixStream, st: Shared, mut stop: watch::Receiver<String>) {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     let (tx, mut rx) = mpsc::unbounded_channel::<Resp>();
@@ -212,7 +219,8 @@ async fn handle(stream: UnixStream, st: Shared) {
         while let Some(m) = rx.recv().await {
             let mut line = serde_json::to_string(&m).expect("serializable");
             line.push('\n');
-            if w.write_all(line.as_bytes()).await.is_err() {
+            let last = matches!(m, Resp::ShuttingDown { .. });
+            if w.write_all(line.as_bytes()).await.is_err() || last {
                 break;
             }
         }
@@ -220,7 +228,19 @@ async fn handle(stream: UnixStream, st: Shared) {
     let conn = st.lock().unwrap().next_conn();
     let mut peer: Option<Peer> = None;
     let mut entry: Option<String> = None;
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line,
+            _ = stop.changed() => {
+                let by = stop.borrow().clone();
+                let _ = tx.send(Resp::ShuttingDown { by });
+                let _ = writer.await;
+                // Not a disconnect: the entry stays in the database for its CLI to
+                // reclaim from the next server.
+                return;
+            }
+        };
+        let Ok(Some(line)) = line else { break };
         let req: Req = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
@@ -246,6 +266,7 @@ async fn handle(stream: UnixStream, st: Shared) {
                     Some(Resp::Welcome {
                         proto: PROTO,
                         retry_window_ms: retry,
+                        pid: Some(std::process::id()),
                     })
                 } else {
                     Some(Resp::Error {
@@ -377,6 +398,7 @@ fn dispatch(
             Ok(items) => Some(Resp::ShadowLog { items }),
             Err(e) => err(e),
         },
+        Req::Shutdown => Some(done(Ok(s.shutdown(&p.actor())))),
     }
 }
 

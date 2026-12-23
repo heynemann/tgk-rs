@@ -303,3 +303,108 @@ fn daemon_starts_in_background_and_repeat_starts_are_no_ops() {
             .success()
     });
 }
+
+fn up(home: &Path) -> bool {
+    tgk(home, &["status"]).output().unwrap().status.success()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn shutdown_stops_the_server_and_queued_runs_survive_it() {
+    let mut s = Server::start();
+    let run = s.spawn(&["--group", "g", "--json", "sleep", "2"]);
+    wait_until(|| s.group("g")["running"] == 1);
+    let wait = s.spawn(&["--group", "g", "--json", "true"]);
+    wait_until(|| s.group("g")["waiting"] == 1);
+
+    let stopped = s.out(&["shutdown"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    let message = stdout(&stopped);
+    assert!(message.contains("keep going (1)"), "{message}");
+    assert!(message.contains("waiting ones (1)"), "{message}");
+    assert!(!up(s.home.path()), "stopped before `tgk shutdown` returns");
+    assert!(s.proc.take().unwrap().wait().unwrap().success());
+
+    s.restart();
+    for client in [run, wait] {
+        let out = client.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(has(&events(&out), "reconnected"), "{out:?}");
+    }
+    assert_eq!(s.group("g")["waiting"], 0);
+}
+
+#[test]
+fn shutdown_without_a_server_is_a_no_op() {
+    let home = tempfile::tempdir().unwrap();
+    let out = tgk(home.path(), &["shutdown"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("no server running"));
+}
+
+/// Starts and stops a daemon with only `tools` (name, target) on its PATH.
+fn daemon_with_tools(tools: &[(&str, &Path)]) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let path = tempfile::tempdir().unwrap();
+    for (name, target) in tools {
+        std::os::unix::fs::symlink(target, path.path().join(name)).unwrap();
+    }
+    let cmd = |args: &[&str]| {
+        let mut c = tgk(home.path(), args);
+        c.env("PATH", path.path());
+        c
+    };
+    let started = cmd(&["server", "--daemon"]).output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    assert!(up(home.path()));
+    let stopped = cmd(&["shutdown"]).output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(!up(home.path()));
+    stdout(&started)
+}
+
+fn installed(tool: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(tool))
+        .find(|p| p.is_file())
+}
+
+#[test]
+fn daemon_runs_in_tmux_or_screen_when_installed() {
+    for tool in ["tmux", "screen"] {
+        let Some(path) = installed(tool) else {
+            eprintln!("skipped: no {tool}");
+            continue;
+        };
+        let out = daemon_with_tools(&[(tool, &path)]);
+        assert!(out.contains(&format!("in {tool}")), "{out}");
+    }
+}
+
+#[test]
+fn daemon_falls_back_to_a_plain_process() {
+    let out = daemon_with_tools(&[]);
+    assert!(!out.contains("in tmux") && !out.contains("in screen"));
+    // Installed but unusable: one fails to start a session, one's session dies at once.
+    let broken = [Path::new("/usr/bin/false"), Path::new("/usr/bin/true")];
+    let out = daemon_with_tools(&[("tmux", broken[0]), ("screen", broken[1])]);
+    assert!(
+        !out.contains("in tmux") && !out.contains("in screen"),
+        "{out}"
+    );
+}
+
+#[test]
+fn daemon_reports_why_the_server_cannot_start() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("state.db"), "not a database, just text").unwrap();
+    let out = tgk(home.path(), &["server", "--daemon"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(125));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("server.log"), "{err}");
+    let log = std::fs::read_to_string(home.path().join("server.log")).unwrap();
+    assert!(log.contains("opening"), "{log}");
+}

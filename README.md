@@ -137,12 +137,15 @@ In the selected `e2e-chrome` row, **MAX 2**, **RUN 2** and **WAIT 2** mean both 
 
 **Quitting an attached dashboard leaves the server running.** If the dashboard started the server itself, `q` stops it. Running commands continue, and clients try to reconnect when you restart the server.
 
+To stop the server from anywhere, run `tgk shutdown`. Every open dashboard then asks whether to restart it: `y` starts it again, `n` closes the dashboard.
+
 <details>
 <summary>Background mode, logs and terminal settings</summary>
 
-- `tgk server --daemon` starts a background server and returns once it accepts connections. Logs go to `server.log` next to the database.
+- `tgk server --daemon` starts a background server and returns once it accepts connections. It keeps running when you close the terminal: inside `tmux` or `screen` if one is installed, otherwise as a detached process. Logs go to `server.log` next to the database.
+- `tgk shutdown` stops the server, whether it runs in the background or in another terminal, and does nothing if there isn't one. Queues are saved, so `tgk shutdown && tgk server --daemon` restarts it, for example after an upgrade.
 - `tgk server --headless` stays in the foreground and logs to stderr. Without a TTY, `tgk server` also runs without a dashboard.
-- Both `--daemon` and `--headless` exit successfully if the server is already running. An attached dashboard reconnects automatically after a restart.
+- Both `--daemon` and `--headless` exit successfully if the server is already running. An attached dashboard reconnects automatically once the server is back.
 - At 140 columns or wider, system load and suggestions move to a sidebar. Set [`NO_COLOR`](https://no-color.org) to disable colors.
 
 </details>

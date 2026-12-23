@@ -13,6 +13,7 @@ pub struct Conn {
     pub writer: UnixStream,
     pub reader: BufReader<UnixStream>,
     pub retry_window_ms: u64,
+    pub server_pid: Option<u32>,
 }
 
 pub fn cwd() -> String {
@@ -28,6 +29,7 @@ impl Conn {
             reader: BufReader::new(writer.try_clone()?),
             writer,
             retry_window_ms: 0,
+            server_pid: None,
         };
         let cmdline = shell_join(&std::env::args().collect::<Vec<_>>());
         c.send(&Req::Hello {
@@ -38,8 +40,13 @@ impl Conn {
         })?;
         match c.recv()? {
             Some(Resp::Welcome {
-                retry_window_ms, ..
-            }) => c.retry_window_ms = retry_window_ms,
+                retry_window_ms,
+                pid,
+                ..
+            }) => {
+                c.retry_window_ms = retry_window_ms;
+                c.server_pid = pid;
+            }
             Some(Resp::Error { message }) => return Err(io::Error::other(message)),
             other => {
                 return Err(io::Error::other(format!(

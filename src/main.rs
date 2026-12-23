@@ -40,6 +40,12 @@ enum Cmd {
         #[arg(long)]
         daemon: bool,
     },
+    /// Stop the server, wherever it runs. Open dashboards offer to restart it.
+    /// Exits 0 if none is running
+    Shutdown {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show groups, limits and queued/running entries
     Status {
         #[arg(long, short)]
@@ -119,6 +125,7 @@ fn main() {
     } else {
         match Cli::parse().cmd {
             Cmd::Server { headless, daemon } => server::main(headless, daemon),
+            Cmd::Shutdown { json } => admin::shutdown(json),
             Cmd::Status { group, json } => admin::request(&Req::Status { group }, json),
             Cmd::Config { cmd, json } => admin::request(
                 &match cmd {

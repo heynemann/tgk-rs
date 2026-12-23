@@ -66,6 +66,7 @@ pub enum Req {
     ShadowLog {
         limit: usize,
     },
+    Shutdown,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,13 @@ pub enum Resp {
     Welcome {
         proto: u32,
         retry_window_ms: u64,
+        /// The server's; absent from older servers.
+        #[serde(default)]
+        pid: Option<u32>,
+    },
+    /// Sent to every connection before a requested shutdown closes it.
+    ShuttingDown {
+        by: String,
     },
     Position {
         id: String,

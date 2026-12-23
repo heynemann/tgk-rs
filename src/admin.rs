@@ -1,7 +1,10 @@
+use std::time::{Duration, Instant};
+
 use crate::{
     conn::{Conn, no_server_message},
     proto::{GroupStatus, Req, Resp},
     run::EXIT_TGK,
+    server::server_running,
     util::{fmt_bytes, fmt_duration, fmt_elapsed, now_ms},
 };
 
@@ -59,6 +62,46 @@ pub fn request(req: &Req, json: bool) -> i32 {
             }
         }
         other => println!("{other:?}"),
+    }
+    0
+}
+
+/// Stops the server and returns once it no longer accepts connections, so a new one can
+/// be started right after.
+pub fn shutdown(json: bool) -> i32 {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let message = if server_running() {
+        let reply = Conn::open().and_then(|mut c| {
+            c.send(&Req::Shutdown)?;
+            c.recv()
+        });
+        match reply {
+            Ok(Some(Resp::Done { message })) => message,
+            Ok(Some(Resp::Error { message })) if message.starts_with("bad request") => {
+                return error(
+                    "the running server is older than `tgk shutdown`; press q in its dashboard \
+                     or run `pkill -f 'tgk server'`",
+                    json,
+                );
+            }
+            Ok(Some(Resp::Error { message })) => return error(&message, json),
+            Ok(other) => return error(&format!("unexpected reply from server: {other:?}"), json),
+            Err(e) => return error(&no_server_message(&e), json),
+        }
+    } else {
+        "no server running".to_string()
+    };
+    let asked = Instant::now();
+    while server_running() {
+        if asked.elapsed() > TIMEOUT {
+            return error("the server is still accepting connections after 5s", json);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if json {
+        println!("{}", serde_json::json!({"message": message}));
+    } else {
+        println!("tgk: {message}");
     }
     0
 }

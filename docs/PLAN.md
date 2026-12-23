@@ -36,6 +36,12 @@ tgk suggestions [list|accept <id>|dismiss <id>] [--json]
 - **One server per OS user.** `tgk server --headless` and `tgk server --daemon`
   (background, implies `--headless`, logs to `server.log` in the state dir) exit
   0 without doing anything if the socket answers; a dead socket file is replaced.
+- **Background host.** `--daemon` runs in tmux (private socket `tmux.sock` in the state
+  dir, so the user's tmux config, environment and `kill-server` don't apply), else in
+  screen, else as a plain `setsid` process. A host that can't start falls through.
+- **Shutdown.** `tgk shutdown` tells every connection (`shutting_down`) before closing.
+  Entries stay in the DB for their CLIs to reclaim. Dashboards ask whether to restart:
+  the one that ran the server re-executes `tgk server`, attached ones start a daemon.
 
 ## Run lifecycle
 

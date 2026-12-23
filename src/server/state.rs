@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BinaryHeap, HashMap, VecDeque},
 };
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use super::{
     advisor::{self, GroupInput, LiveGroup, LivePressure, Run, Shadow},
@@ -190,6 +190,8 @@ pub struct State {
     next_conn: u64,
     next_seq: i64,
     pending_sigkills: Vec<(u32, u64)>,
+    /// Changes once, to who asked, when the server is told to shut down.
+    pub stop: watch::Sender<String>,
 }
 
 fn log(headless: bool, msg: &str) {
@@ -280,6 +282,7 @@ impl State {
             next_conn: 0,
             next_seq: 0,
             pending_sigkills: Vec::new(),
+            stop: watch::Sender::default(),
         };
         for (k, v) in db_ok(headless, st.db.settings()).unwrap_or_default() {
             if let (Some(slot), Ok(ms)) = (st.settings.get_mut(k.as_str()), parse_duration(&v)) {
@@ -840,6 +843,26 @@ impl State {
         self.toast = Some((change, row.ts_ms));
         self.audit.push_front(row);
         self.audit.truncate(AUDIT_KEEP);
+    }
+
+    /// Starts shutting the server down. Queue entries stay in the database, so their CLIs
+    /// pick up where they were if a server is back within `cli.retry_window`.
+    pub fn shutdown(&mut self, actor: &str) -> String {
+        let running = self.entries.values().filter(|e| e.running).count();
+        let waiting = self.entries.len() - running;
+        self.record_audit(actor, "server", "running", "shut down");
+        self.stop.send_replace(actor.to_string());
+        let mut message = vec![format!("server stopped (pid {})", std::process::id())];
+        if running > 0 {
+            message.push(format!("running commands keep going ({running})"));
+        }
+        if waiting > 0 {
+            let window = fmt_duration(self.setting("cli.retry_window"));
+            message.push(format!(
+                "waiting ones ({waiting}) give up unless a server is back within {window}"
+            ));
+        }
+        message.join("; ")
     }
 
     pub fn accept_suggestion(

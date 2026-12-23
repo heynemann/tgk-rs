@@ -51,6 +51,15 @@ tgk kick <entry-id> --json        # {"message": ...}; waiting: removed (its CLI 
 tgk move <entry-id> --to 1 --json # {"message": ...}; reorder a waiting entry; 1 = next to start
 ```
 
+## Stop or restart the server
+
+```sh
+tgk shutdown --json                        # {"message": ...}; exits 0 without a server too
+tgk shutdown && tgk server --daemon        # restart, e.g. after an upgrade
+```
+
+Running commands keep going, and queued ones keep their place if a server is back within `cli.retry_window`. Open dashboards ask their user whether to restart it.
+
 ## Suggestions
 
 Live suggestions are off while the history-based advisor below is being tuned, so `items` is always empty for now.

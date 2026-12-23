@@ -59,6 +59,6 @@ It returns once the server accepts connections, and exits 0 without doing anythi
 
 ## Shared state: only when the user asks
 
-Limits, kicks, queue order and suggestions affect every agent and person on this machine. You MUST change them only when the user asks: no kicking or moving other runs, no limit changes, no accepting suggestions on your own initiative. Mention relevant suggestions (`tgk suggestions --json`) to the user and let them decide.
+Limits, kicks, queue order, suggestions and the server itself affect every agent and person on this machine. You MUST change them only when the user asks: no kicking or moving other runs, no limit changes, no accepting suggestions, no `tgk shutdown` on your own initiative. Mention relevant suggestions (`tgk suggestions --json`) to the user and let them decide.
 
-When the user does ask, or wants to know what tgk is doing, read [`references/admin.md`](references/admin.md) for `tgk status`, `tgk config`, `kick`, `move` and `suggestions`. If they describe a group loosely ("the browser tests"), resolve it with step 3's order; when two groups fit equally, ask which one before changing anything.
+When the user does ask, or wants to know what tgk is doing, read [`references/admin.md`](references/admin.md) for `tgk status`, `tgk config`, `kick`, `move`, `suggestions` and `shutdown`. If they describe a group loosely ("the browser tests"), resolve it with step 3's order; when two groups fit equally, ask which one before changing anything.
