@@ -42,6 +42,8 @@ const CROWDED: f64 = 1.5;
 const PSI_MEM_FULL_BAR: f64 = 10.0;
 const MAC_WARNING: u8 = 2;
 const Z90: f64 = 1.645;
+/// Strict because the test reruns with every few finished runs: 7 of 7 flips, 10 of 11.
+const FLIP_ALPHA: f64 = 0.01;
 
 const FLAP_PENALTY: f64 = 1000.0;
 const FLAP_SUPPRESS: f64 = 2000.0;
@@ -164,9 +166,9 @@ pub struct Evidence {
     /// Throughput gain of one more slot, 90% interval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain: Option<[f64; 2]>,
-    /// Failure share at `max - 1` and at `max` concurrent runs.
+    /// Back-to-back runs of one job that failed `[only at max, only with fewer]` at once.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_share: Option<[f64; 2]>,
+    pub failure_flips: Option<[usize; 2]>,
     pub incidents: usize,
     pub oom_incidents: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,6 +242,12 @@ impl Proposal {
                 hi * 100.0
             ));
         }
+        if let (Kind::Decrease, Some([at_max, fewer])) = (self.kind, e.failure_flips) {
+            why.push(format!(
+                "of back-to-back runs of one command, {at_max} failed only at the limit and \
+                 {fewer} only with fewer"
+            ));
+        }
         if e.incidents > 0 {
             why.push(format!(
                 "{} crowded runs under memory pressure ({} OOM)",
@@ -303,15 +311,55 @@ fn percentile(values: &mut [f64], p: f64) -> Option<f64> {
     values.get(as_index(idx)).copied()
 }
 
-fn wilson(failures: usize, n: usize) -> Option<(f64, f64, f64)> {
-    if n == 0 {
-        return None;
+/// Flips between back-to-back runs of one job where both the outcome and the crowding
+/// changed: how many failed only at `m` runs at once, and how many only with fewer.
+///
+/// Most failures are broken code, whatever else is running, so failure rates mislead: one
+/// broken test rerun while runs overlapped looks like contention. If crowding doesn't
+/// matter, these flips go either way equally often, and reruns with the same result don't
+/// count at all. Each run is in at most one flip, so flips are independent.
+fn failure_flips(runs: &[&Run], m: u32) -> [usize; 2] {
+    let mut by_job: HashMap<&str, Vec<(u64, bool, bool)>> = HashMap::new();
+    for r in runs {
+        let failed = match r.outcome.as_str() {
+            "ok" => false,
+            "failed" | "runtime_timeout" | "lost" => true,
+            _ => continue,
+        };
+        let (Some(key), Some(c)) = (r.job_key.as_deref(), r.grp_conc) else {
+            continue;
+        };
+        let at_max = in_band(c, m);
+        if at_max || c < f64::from(m) - 0.5 {
+            by_job.entry(key).or_default().push((r.end, failed, at_max));
+        }
     }
-    let (n, p) = (count_f64(n), count_f64(failures) / count_f64(n));
-    let z2 = Z90 * Z90;
-    let center = (p + z2 / (2.0 * n)) / (1.0 + z2 / n);
-    let half = Z90 * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt() / (1.0 + z2 / n);
-    Some((p, center - half, center + half))
+    let mut flips = [0, 0];
+    for job in by_job.values_mut() {
+        job.sort_by_key(|r| r.0);
+        let mut i = 1;
+        while i < job.len() {
+            let ((_, failed, at_max), (_, next_failed, next_at_max)) = (job[i - 1], job[i]);
+            if failed != next_failed && at_max != next_at_max {
+                flips[usize::from(failed != at_max)] += 1;
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+    flips
+}
+
+/// One-sided sign test: chance of at least `hits` out of `hits + misses` fair coin flips.
+fn sign_test([hits, misses]: [usize; 2]) -> f64 {
+    let n = hits + misses;
+    let mut term = 0.5f64.powf(count_f64(n));
+    let mut tail = 0.0;
+    for k in 0..=misses {
+        tail += term;
+        term *= count_f64(n - k) / count_f64(k + 1);
+    }
+    tail
 }
 
 /// Theil–Sen slope with Sen's 90% interval.
@@ -436,31 +484,8 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
         }
     }
 
-    // Failure rate at max - 1 vs max concurrent runs.
-    let failure_rise = (m >= 2).then(|| {
-        let band = |k| {
-            let rs: Vec<&&Run> = g
-                .runs
-                .iter()
-                .filter(|r| r.grp_conc.is_some_and(|c| in_band(c, k)))
-                .filter(|r| {
-                    matches!(
-                        r.outcome.as_str(),
-                        "ok" | "failed" | "runtime_timeout" | "lost"
-                    )
-                })
-                .collect();
-            let failed = rs.iter().filter(|r| r.outcome != "ok").count();
-            (rs.len() >= MIN_BAND)
-                .then(|| wilson(failed, rs.len()))
-                .flatten()
-        };
-        let (below, at) = (band(m - 1)?, band(m)?);
-        ev.failure_share = Some([below.0, at.0]);
-        // The interval at `max` lies wholly above the one at `max - 1`.
-        Some(at.1 > below.2)
-    });
-    let failure_rise = failure_rise.flatten().unwrap_or(false);
+    let flips = failure_flips(&g.runs, m);
+    ev.failure_flips = (flips != [0, 0]).then_some(flips);
 
     // Throughput: slowdown per extra same-group run.
     let points = fit_points(&g.runs, |r| r.grp_conc);
@@ -473,7 +498,7 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
         ev.gain = Some([ratio * (-hi).exp() - 1.0, ratio * (-lo).exp() - 1.0]);
     }
 
-    if m >= 2 && failure_rise {
+    if m >= 2 && sign_test(flips) <= FLIP_ALPHA {
         return propose(
             Kind::Decrease,
             m - 1,
@@ -526,9 +551,6 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
     }
     if g.runs.iter().any(|r| r.memory_incident(total_mem)) {
         return Verdict::Hold("memory pressure seen in the lookback");
-    }
-    if failure_rise {
-        return Verdict::Hold("failures rise with concurrency");
     }
 
     // Memory envelope: measured system peak at the limit plus one more run.
@@ -1027,7 +1049,7 @@ mod tests {
         let Verdict::Propose(p) = v else {
             unreachable!("proposed() checked it")
         };
-        assert_eq!(p.evidence.failure_share, Some([0.0, 0.8]));
+        assert_eq!(p.evidence.failure_flips, Some([8, 0]));
     }
 
     #[test]
@@ -1040,6 +1062,90 @@ mod tests {
                 "{alone}/10 alone, {paired}/10 paired"
             );
         }
+    }
+
+    /// Runs of `job` in time order, `(concurrency, ok)`, the last one ending at `NOW`.
+    fn history(job: &str, runs: &[(f64, bool)]) -> Vec<Run> {
+        let age = |i: usize| (runs.len() - 1 - i) as u64 * 60_000;
+        runs.iter()
+            .enumerate()
+            .map(|(i, (conc, ok))| {
+                let mut r = run(2, *conc, NOW - age(i), 60_000, 0);
+                r.job_key = Some(job.into());
+                r.outcome = if *ok { "ok" } else { "failed" }.into();
+                r
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rerunning_a_broken_test_is_not_blamed_on_concurrency() {
+        // e2e-chrome on 2026-12-22: other jobs passed alone, and one broken test was
+        // rerun, failing alone and in pairs.
+        let mut runs = history("healthy", &[(1.0, true); 30]);
+        runs.extend(history(
+            "broken",
+            &[
+                (1.0, false),
+                (2.0, false),
+                (2.0, false),
+                (1.0, false),
+                (2.0, false),
+                (2.0, false),
+                (2.0, false),
+            ],
+        ));
+        assert_eq!(verdict(2, &runs, &[]), Verdict::Hold("limit does not bind"));
+
+        // Broken while it happened to run in pairs only: one breakage, not nine.
+        let mut rerun = vec![(1.0, true); 9];
+        rerun.extend([(2.0, false); 9]);
+        let runs = history("k", &rerun);
+        assert_eq!(verdict(2, &runs, &[]), Verdict::Hold("limit does not bind"));
+    }
+
+    #[test]
+    fn code_broken_and_fixed_between_runs_is_not_blamed_on_concurrency() {
+        // fast-gate on 2026-12-20: of seven jobs that went from failing to passing while
+        // the crowding changed, five happened to fail in the more crowded run.
+        let mut runs = Vec::new();
+        for (i, crowded_failed) in [true, true, false, true, true, false, true]
+            .into_iter()
+            .enumerate()
+        {
+            let (first, then) = if crowded_failed {
+                (2.0, 1.0)
+            } else {
+                (1.0, 2.0)
+            };
+            runs.extend(history(&format!("job{i}"), &[(first, false), (then, true)]));
+        }
+        assert_eq!(verdict(2, &runs, &[]), Verdict::Hold("limit does not bind"));
+    }
+
+    #[test]
+    fn a_flaky_job_that_overlaps_more_is_not_blamed_on_concurrency() {
+        // Each job fails equally often alone and in pairs, but the flaky one is mostly
+        // paired and the stable one mostly alone.
+        let flaky = |conc| [(conc, false), (conc, true)];
+        let mut mostly_paired = flaky(1.0).to_vec();
+        mostly_paired.extend((0..10).flat_map(|_| flaky(2.0)));
+        let mut mostly_alone = vec![(1.0, true); 20];
+        mostly_alone.extend([(2.0, true); 2]);
+        let mut runs = history("flaky", &mostly_paired);
+        runs.extend(history("stable", &mostly_alone));
+        assert_eq!(verdict(2, &runs, &[]), Verdict::Hold("limit does not bind"));
+    }
+
+    #[test]
+    fn a_job_that_only_fails_in_pairs_is_caught_among_healthy_ones() {
+        let on_and_off: Vec<_> = (0..8).flat_map(|_| [(1.0, true), (2.0, false)]).collect();
+        let mut runs = history("contended", &on_and_off);
+        runs.extend(history("healthy", &[(1.0, true); 30]));
+        assert_eq!(
+            proposed(&verdict(2, &runs, &[])),
+            (Kind::Decrease, 2, 1, false)
+        );
     }
 
     /// Runs three times slower in pairs than alone, with `others(paired, i)` runs of

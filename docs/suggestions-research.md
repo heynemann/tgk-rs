@@ -240,7 +240,7 @@ The 2 s sampler only feeds the safety path.
    slope of job-normalized log duration against in-group concurrency.
    With less data: a **trial** suggestion (§5.5).
 4. *No hard-pressure incident* attributable to the group in 7 d, and no failure-rate
-   rise at higher concurrency (Wilson intervals do not overlap).
+   rise at higher concurrency (below).
 
 **Decrease, safety path** (bypasses settle and locks; max once per 24 h per group;
 never below 1):
@@ -254,6 +254,13 @@ never below 1):
 
 **Decrease, throughput path**: confidently retrograde (`s_lo ≥ ln(m/m−1)`, so one
 fewer slot gives at least equal throughput), or failures rising with concurrency.
+
+The failure test looks at back-to-back runs of one job where the outcome flipped *and*
+the crowding changed between `m` and fewer. If concurrency doesn't matter, the flips go
+either way equally often; a one-sided 1% sign test must reject that (7 of 7 flips, 10 of
+11). Most failures are broken code, so failure *rates* mislead: 0.3.0 and 0.3.1 compared
+them (Wilson intervals, Appendix C §7.3) and blamed concurrency for one broken test being
+rerun.
 
 **Machine-wide, not group**: if slowdown correlates with *other* groups' load more
 than with this group's, emit no group change. Show one note naming the busy groups
