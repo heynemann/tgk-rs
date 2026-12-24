@@ -62,18 +62,18 @@ Running commands keep going, and queued ones keep their place if a server is bac
 
 ## Suggestions
 
-Live suggestions are off while the history-based advisor below is being tuned, so `items` is always empty for now.
+The server decides from finished runs over the last 7 days: queueing, whether one more run fits in memory, slowdown per extra run, failures that only happen while runs overlap, and memory stalls. It never changes a limit itself.
 
 ```sh
-tgk suggestions --json            # {"items": [{"id", "group", "from", "to", "reason", "created_ms"}]}
-tgk suggestions accept <id> --json
-tgk suggestions dismiss <id> --json
+tgk suggestions --json            # {"items": [{"id", "group", "kind", "from", "to", "reason", "created_ms"}]}
+tgk suggestions accept <id> --json   # sets the group's max to `to`
+tgk suggestions dismiss <id> --json  # stays away 1d, then 3d, then 7d, unless its evidence doubles or max changes
 ```
 
-The advisor runs in shadow mode: it decides from finished runs over the last 7 days (queueing, whether one more run fits in memory, slowdown per extra run, memory stalls) and only records what it would suggest. Nothing it reports can be accepted.
+`kind` is `increase`, `trial` (one more should fit, but whether it helps isn't measured yet), `decrease`, or `note` (explains why the limit should stay; can only be dismissed).
 
 ```sh
-tgk suggestions shadow --limit 20 --json
-# {"items": [{"ts_ms", "group", "event": "suggest|expire|obsolete",
-#             "kind": "increase|trial|decrease|note", "from", "to", "rule", "summary", "evidence": {...}}]}
+tgk suggestions log --limit 20 --json
+# {"items": [{"ts_ms", "group", "event": "suggest|accept|dismiss|expire|obsolete",
+#             "kind", "from", "to", "rule", "summary", "evidence": {...}}]}
 ```

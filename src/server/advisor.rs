@@ -1,11 +1,12 @@
-//! Shadow-mode concurrency advisor (docs/suggestions-research.md §5.3–§5.4).
+//! Suggests changes to groups' limits (docs/suggestions-research.md §5.3–§5.4).
 //!
-//! Decides from finished runs over days instead of a short utilization window, and only
-//! reports what it would suggest; no live suggestions are made until the cut-over.
+//! Decides from finished runs over days instead of a short utilization window. It only
+//! suggests: limits change when the user accepts. Its state is saved, so a restart
+//! doesn't bring dismissed suggestions back or restart the clock on evidence.
 
 use std::collections::{HashMap, VecDeque};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::util::count_f64;
 
@@ -33,6 +34,9 @@ const OOM_BUMP: f64 = 1.2;
 const OOM_SYS_MEM: f64 = 0.90;
 const MIN_PEAKS: usize = 5;
 const MIN_AT_LIMIT: usize = 10;
+/// A pending "one more fits" or "wouldn't fit" stands until the projection is this far
+/// past the budget, so a borderline group doesn't alternate between the two.
+const FIT_DEAD_BAND: f64 = 0.05;
 /// Quantiles kept of each side of a memory projection, which adds up every pair.
 const MIX_POINTS: usize = 200;
 const MIN_BAND: usize = 5;
@@ -53,7 +57,9 @@ const FLAP_HALF_LIFE_MS: f64 = 3_600_000.0;
 const FLAP_WINDOW_MS: u64 = DAY_MS;
 
 pub const LIVE_WINDOW_MS: u64 = 30_000;
-const LIVE_STRIKES: u32 = 2;
+/// Checks in a row, 30 s apart, that must find memory stalling: a limit is a lasting
+/// change, so one bad minute isn't enough.
+const LIVE_STRIKES: u32 = 4;
 
 /// One finished run inside the lookback window.
 #[derive(Clone, Debug, Default)]
@@ -122,7 +128,7 @@ pub struct GroupInput<'a> {
     pub changes: &'a [MaxChange],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Increase,
@@ -132,8 +138,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn up(self) -> bool {
-        matches!(self, Kind::Increase | Kind::Trial | Kind::Note)
+    /// Kinds that count as the same advice: dismissing one covers the others.
+    fn slot(self) -> usize {
+        match self {
+            Kind::Decrease => 0,
+            Kind::Increase | Kind::Trial => 1,
+            Kind::Note => 2,
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -146,7 +157,8 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Evidence {
     pub runs: usize,
     pub runs_at_limit: usize,
@@ -181,12 +193,12 @@ pub struct Evidence {
     pub running: Option<usize>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Proposal {
     pub kind: Kind,
     pub from: u32,
     pub to: u32,
-    pub rule: &'static str,
+    pub rule: String,
     pub urgent: bool,
     pub evidence: Evidence,
 }
@@ -196,9 +208,21 @@ impl Proposal {
     fn strength(&self) -> f64 {
         let e = &self.evidence;
         match self.kind {
-            Kind::Decrease => e.slope.map_or(count_f64(e.incidents), |s| s[1]),
+            Kind::Decrease => {
+                let slowdown = e.slope.map_or(0.0, |s| s[1].max(0.0));
+                let failures = e.failure_flips.map_or(0, |f| f[0]);
+                count_f64(e.incidents) + count_f64(failures) + slowdown
+            }
             _ => e.wait_min_per_day.unwrap_or(0.0),
         }
+    }
+
+    /// The memory projection is within `FIT_DEAD_BAND` of the budget.
+    fn borderline_fit(&self) -> bool {
+        self.evidence
+            .projected_peak_bytes
+            .zip(self.evidence.budget_bytes)
+            .is_some_and(|(p, b)| (as_f64(p) / as_f64(b.max(1)) - 1.0).abs() <= FIT_DEAD_BAND)
     }
 
     /// Ranks competing routine proposals: queueing relieved per byte of memory added.
@@ -208,7 +232,6 @@ impl Proposal {
     }
 
     pub fn summary(&self, group: &str) -> String {
-        let e = &self.evidence;
         let arrow = match self.kind {
             Kind::Increase | Kind::Trial => "↑",
             Kind::Decrease => "↓",
@@ -219,18 +242,28 @@ impl Proposal {
         } else {
             format!("max {} → {}", self.from, self.to)
         };
-        let mut why = vec![self.rule.to_string()];
+        format!(
+            "{arrow} {group} {change} ({}): {}",
+            self.kind.as_str(),
+            self.why()
+        )
+    }
+
+    /// The evidence, for people.
+    pub fn why(&self) -> String {
+        let e = &self.evidence;
+        let mut why = vec![self.rule.clone()];
         if let Some(w) = e.wait_min_per_day {
             let bind = e
                 .binding_share
                 .map(|b| {
                     format!(
-                        ", at limit with runs waiting {:.0}% of busy time",
+                        ", and the group was full with runs waiting {:.0}% of the time",
                         b * 100.0
                     )
                 })
                 .unwrap_or_default();
-            why.push(format!("queues {w:.0} min/day{bind}"));
+            why.push(format!("runs waited {w:.0} min/day{bind}"));
         }
         if let (Some(p), Some(w), Some(b)) = (
             e.projected_peak_bytes,
@@ -238,7 +271,8 @@ impl Proposal {
             e.budget_bytes,
         ) {
             why.push(format!(
-                "one more run projects {} ({} for 1 run in 100) of {} budget",
+                "with one more, memory usually peaks under {} ({} once in 100 runs; tgk \
+                 allows {})",
                 gib(p),
                 gib(w),
                 gib(b)
@@ -246,7 +280,7 @@ impl Proposal {
         }
         if let Some([lo, hi]) = e.gain {
             why.push(format!(
-                "throughput {:+.0}%…{:+.0}%",
+                "throughput {:+.0}% to {:+.0}%",
                 lo * 100.0,
                 hi * 100.0
             ));
@@ -259,18 +293,14 @@ impl Proposal {
         }
         if e.incidents > 0 {
             why.push(format!(
-                "{} crowded runs under memory pressure ({} OOM)",
+                "{} overlapping runs hit memory pressure ({} ran out of memory)",
                 e.incidents, e.oom_incidents
             ));
         }
         if let Some(p) = e.live_mem_full {
             why.push(format!("memory stalled {p:.0}% of the last 30 s"));
         }
-        format!(
-            "{arrow} {group} {change} ({}): {}",
-            self.kind.as_str(),
-            why.join("; ")
-        )
+        why.join("; ")
     }
 }
 
@@ -467,12 +497,12 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
         runs_at_limit: at_m.len(),
         ..Evidence::default()
     };
-    let propose = |kind, to, rule, urgent, evidence| {
+    let propose = |kind, to, rule: &str, urgent, evidence| {
         Verdict::Propose(Box::new(Proposal {
             kind,
             from: m,
             to,
-            rule,
+            rule: rule.to_string(),
             urgent,
             evidence,
         }))
@@ -669,70 +699,80 @@ pub fn flap_suppressed(changes: &[MaxChange], now: u64) -> bool {
     suppressed && decay(penalty, now.saturating_sub(at)) > FLAP_REUSE
 }
 
-/// What the shadow advisor reports.
+/// Something that happened to a suggestion.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
     pub group: String,
-    /// `suggest`, `expire` (evidence gone for `EXPIRE_MS`) or `obsolete` (max changed or
-    /// group pinned).
+    /// `suggest`, `accept`, `dismiss`, `expire` (evidence gone for `EXPIRE_MS`) or
+    /// `obsolete` (max changed, group pinned or better advice replaced it).
     pub transition: &'static str,
     pub proposal: Proposal,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Track {
     last_eval_ms: u64,
     finished_since_eval: usize,
-    candidate: Option<(Kind, u32, u64, u32)>,
+    candidate: Option<Candidate>,
     active: Option<Active>,
-    /// Indexed by `Kind::up`: `[down, up]`.
-    backoff: [Backoff; 2],
+    /// What the user dismissed, by `Kind::slot`.
+    dismissed: [Dismissed; 3],
     last_safety_ms: Option<u64>,
 }
 
-impl Track {
-    /// Drops the active suggestion once its evidence has been gone for `EXPIRE_MS`,
-    /// backing off its direction like a dismissal.
-    fn expire(&mut self, max: u32, now: u64) -> Option<Proposal> {
-        if self
-            .active
-            .as_ref()
-            .is_none_or(|a| now.saturating_sub(a.last_true_ms) < EXPIRE_MS)
-        {
-            return None;
-        }
-        let a = self.active.take()?;
-        let slot = &mut self.backoff[usize::from(a.proposal.kind.up())];
-        *slot = Backoff {
-            until_ms: now + BACKOFF_MS[slot.level.min(BACKOFF_MS.len() - 1)],
-            level: slot.level + 1,
-            strength: a.proposal.strength(),
-            max,
-        };
-        Some(a.proposal)
-    }
+/// Advice that isn't shown yet: its evidence has to last.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Candidate {
+    slot: usize,
+    to: u32,
+    first_ms: u64,
+    evals: u32,
 }
 
+/// The suggestion a group shows.
+#[derive(Serialize, Deserialize)]
 struct Active {
-    proposal: Proposal,
+    id: u64,
+    created_ms: u64,
     last_true_ms: u64,
+    proposal: Proposal,
 }
 
-#[derive(Default, Clone, Copy)]
-struct Backoff {
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+struct Dismissed {
     until_ms: u64,
-    level: usize,
+    times: usize,
     strength: f64,
     max: u32,
 }
 
-/// Lifecycle state for shadow suggestions: sustained evidence, one per group, expiry,
-/// backoff after expiry, flap damping, a daily cap and one routine change machine-wide.
-#[derive(Default)]
-pub struct Shadow {
+impl Dismissed {
+    /// Dismissed advice stays away until its time is up, the evidence doubles or the
+    /// limit changes.
+    fn covers(&self, p: &Proposal, now: u64) -> bool {
+        now < self.until_ms && self.max == p.from && p.strength() < 2.0 * self.strength
+    }
+}
+
+/// Lifecycle of suggestions: sustained evidence, one per group, expiry, memory of
+/// dismissals, flap damping, a daily cap and one routine change machine-wide.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Advisor {
     groups: HashMap<String, Track>,
     emitted: VecDeque<u64>,
+    last_id: u64,
+    #[serde(skip)]
     strikes: u32,
+}
+
+/// A suggestion waiting for the user.
+pub struct Pending<'a> {
+    pub id: u64,
+    pub group: &'a str,
+    pub created_ms: u64,
+    pub proposal: &'a Proposal,
 }
 
 /// Memory pressure over the last `LIVE_WINDOW_MS` of 2 s samples.
@@ -759,7 +799,7 @@ pub struct LiveGroup<'a> {
     pub running_rss: u64,
 }
 
-impl Shadow {
+impl Advisor {
     pub fn on_finish(&mut self, group: &str) {
         self.groups
             .entry(group.to_string())
@@ -767,7 +807,71 @@ impl Shadow {
             .finished_since_eval += 1;
     }
 
-    /// Drops everything about a group that was just pinned; reports its pending
+    /// Suggestions waiting for the user, oldest first.
+    pub fn pending(&self) -> Vec<Pending<'_>> {
+        let mut all: Vec<Pending> = self
+            .groups
+            .iter()
+            .filter_map(|(group, t)| {
+                t.active.as_ref().map(|a| Pending {
+                    id: a.id,
+                    group,
+                    created_ms: a.created_ms,
+                    proposal: &a.proposal,
+                })
+            })
+            .collect();
+        all.sort_by_key(|p| p.id);
+        all
+    }
+
+    fn find(&mut self, id: u64) -> Result<(&String, &mut Track), String> {
+        self.groups
+            .iter_mut()
+            .find(|(_, t)| t.active.as_ref().is_some_and(|a| a.id == id))
+            .ok_or_else(|| format!("no suggestion #{id}"))
+    }
+
+    /// Takes a suggestion the user accepted; the caller applies it.
+    pub fn accept(&mut self, id: u64) -> Result<Event, String> {
+        let (group, t) = self.find(id)?;
+        let a = t
+            .active
+            .take_if(|a| a.proposal.kind != Kind::Note)
+            .ok_or_else(|| {
+                format!("suggestion #{id} is a note with nothing to change; dismiss it instead")
+            })?;
+        Ok(event(group, "accept", a.proposal))
+    }
+
+    /// Takes a suggestion the user dismissed. Returns for how long it stays away unless
+    /// its evidence doubles or the limit changes: longer every time.
+    pub fn dismiss(&mut self, id: u64, now: u64) -> Result<(Event, u64), String> {
+        let (group, t) = self.find(id)?;
+        let a = t.active.take().ok_or("no suggestion")?;
+        let p = a.proposal;
+        let past = &mut t.dismissed[p.kind.slot()];
+        let times = if past.max == p.from { past.times } else { 0 };
+        let away = BACKOFF_MS[times.min(BACKOFF_MS.len() - 1)];
+        *past = Dismissed {
+            until_ms: now + away,
+            times: times + 1,
+            strength: p.strength(),
+            max: p.from,
+        };
+        t.candidate = None;
+        Ok((event(group, "dismiss", p), away))
+    }
+
+    /// The user changed a group's limit: advice about the old one is moot.
+    pub fn limit_changed(&mut self, group: &str, max: u32) -> Option<Event> {
+        let t = self.groups.get_mut(group)?;
+        t.candidate = None;
+        let a = t.active.take_if(|a| a.proposal.from != max)?;
+        Some(event(group, "obsolete", a.proposal))
+    }
+
+    /// Drops everything about a group that was pinned or removed; reports its pending
     /// suggestion as obsolete.
     pub fn forget(&mut self, group: &str) -> Option<Event> {
         let active = self.groups.remove(group)?.active?;
@@ -799,18 +903,22 @@ impl Shadow {
                 Verdict::Hold(_) => None,
             };
             let t = self.groups.entry(g.name.to_string()).or_default();
+            if now.saturating_sub(t.last_eval_ms) > EXPIRE_MS {
+                // The server was down: nobody saw the evidence last.
+                t.candidate = None;
+            }
             t.last_eval_ms = now;
             t.finished_since_eval = 0;
-            if t.active.as_ref().is_some_and(|a| a.proposal.from != g.max) {
-                let a = t.active.take().expect("checked above");
-                t.backoff = [Backoff::default(); 2];
+            if let Some(a) = t.active.take_if(|a| a.proposal.from != g.max) {
                 events.push(event(g.name, "obsolete", a.proposal));
             }
-            let mut fresh = None;
             match proposal {
-                Some(p) if t.active.as_ref().is_some_and(|a| same(&a.proposal, &p)) => {
+                Some(p) if t.active.as_ref().is_some_and(|a| stands(&a.proposal, &p)) => {
                     if let Some(a) = &mut t.active {
                         a.last_true_ms = now;
+                        if a.proposal.kind.slot() == p.kind.slot() {
+                            a.proposal = p;
+                        }
                     }
                     t.candidate = None;
                 }
@@ -818,26 +926,34 @@ impl Shadow {
                     t.candidate = None;
                     if t.last_safety_ms
                         .is_none_or(|s| now.saturating_sub(s) >= SAFETY_GAP_MS)
+                        && !t.dismissed[p.kind.slot()].covers(&p, now)
                     {
                         t.last_safety_ms = Some(now);
-                        fresh = Some(p);
+                        t.show(g.name, p, &mut self.last_id, now, &mut events);
                     }
                 }
                 Some(p) => {
-                    let c = match t.candidate {
-                        Some((kind, to, first, evals)) if kind == p.kind && to == p.to => {
-                            (kind, to, first, evals + 1)
-                        }
-                        _ => (p.kind, p.to, now, 1),
-                    };
-                    t.candidate = Some(c);
-                    let sustained = c.3 >= SUSTAIN_EVALS && now.saturating_sub(c.2) >= SUSTAIN_MS;
-                    let b = t.backoff[usize::from(p.kind.up())];
-                    let backed_off =
-                        now < b.until_ms && g.max == b.max && p.strength() < 2.0 * b.strength;
+                    let slot = p.kind.slot();
+                    let c = t.candidate.get_or_insert(Candidate {
+                        slot,
+                        to: p.to,
+                        first_ms: now,
+                        evals: 0,
+                    });
+                    if (c.slot, c.to) != (slot, p.to) {
+                        (c.slot, c.to, c.first_ms, c.evals) = (slot, p.to, now, 0);
+                    }
+                    c.evals += 1;
+                    let sustained =
+                        c.evals >= SUSTAIN_EVALS && now.saturating_sub(c.first_ms) >= SUSTAIN_MS;
+                    // A note gives way to advice the user can act on.
+                    let free = t
+                        .active
+                        .as_ref()
+                        .is_none_or(|a| a.proposal.kind == Kind::Note);
                     if sustained
-                        && t.active.is_none()
-                        && !backed_off
+                        && free
+                        && !t.dismissed[slot].covers(&p, now)
                         && !flap_suppressed(g.changes, now)
                     {
                         ready.push((g.name.to_string(), p));
@@ -845,18 +961,9 @@ impl Shadow {
                 }
                 None => t.candidate = None,
             }
-            if let Some(p) = fresh {
-                let replaced = t.active.replace(Active {
-                    proposal: p.clone(),
-                    last_true_ms: now,
-                });
-                if let Some(old) = replaced {
-                    events.push(event(g.name, "obsolete", old.proposal));
-                }
-                events.push(event(g.name, "suggest", p));
-            }
-            if let Some(p) = t.expire(g.max, now) {
-                events.push(event(g.name, "expire", p));
+            let gone = |a: &mut Active| now.saturating_sub(a.last_true_ms) >= EXPIRE_MS;
+            if let Some(a) = t.active.take_if(gone) {
+                events.push(event(g.name, "expire", a.proposal));
             }
         }
         ready.sort_by(|a, b| b.1.score().total_cmp(&a.1.score()));
@@ -876,19 +983,14 @@ impl Shadow {
                 self.emitted.push_back(now);
             }
             let t = self.groups.entry(name.clone()).or_default();
-            t.candidate = None;
-            t.active = Some(Active {
-                proposal: p.clone(),
-                last_true_ms: now,
-            });
-            events.push(event(&name, "suggest", p));
+            t.show(&name, p, &mut self.last_id, now, &mut events);
         }
         events
     }
 
-    /// Safety path on the 2 s samples, called every 30 s: memory stalls in two
-    /// consecutive checks put the group at its limit with the most resident memory
-    /// down by one.
+    /// Safety path on the 2 s samples, called every 30 s: memory stalling for
+    /// `LIVE_STRIKES` checks in a row puts the group at its limit with the most resident
+    /// memory down by one.
     pub fn live(&mut self, pressure: LivePressure, groups: &[LiveGroup], now: u64) -> Vec<Event> {
         let mut events = Vec::new();
         if pressure.stalled() {
@@ -917,7 +1019,7 @@ impl Shadow {
             kind: Kind::Decrease,
             from: target.max,
             to: target.max - 1,
-            rule: "memory stalls right now",
+            rule: "memory stalls right now".into(),
             urgent: true,
             evidence: Evidence {
                 live_mem_full: pressure.mem_full_pct,
@@ -927,21 +1029,42 @@ impl Shadow {
         };
         let t = self.groups.entry(target.name.to_string()).or_default();
         t.last_safety_ms = Some(now);
-        t.candidate = None;
-        let replaced = t.active.replace(Active {
-            proposal: p.clone(),
-            last_true_ms: now,
-        });
-        if let Some(old) = replaced {
-            events.push(event(target.name, "obsolete", old.proposal));
-        }
-        events.push(event(target.name, "suggest", p));
+        t.show(target.name, p, &mut self.last_id, now, &mut events);
         events
     }
 }
 
-fn same(a: &Proposal, b: &Proposal) -> bool {
-    a.kind == b.kind && a.from == b.from && a.to == b.to
+impl Track {
+    /// Shows a suggestion in place of whatever the group showed before.
+    fn show(
+        &mut self,
+        group: &str,
+        proposal: Proposal,
+        last_id: &mut u64,
+        now: u64,
+        events: &mut Vec<Event>,
+    ) {
+        *last_id += 1;
+        self.candidate = None;
+        let replaced = self.active.replace(Active {
+            id: *last_id,
+            created_ms: now,
+            last_true_ms: now,
+            proposal: proposal.clone(),
+        });
+        if let Some(old) = replaced {
+            events.push(event(group, "obsolete", old.proposal));
+        }
+        events.push(event(group, "suggest", proposal));
+    }
+}
+
+/// Whether the evidence behind `new` still supports the suggestion shown: it's the same
+/// advice, or the memory projection only just crossed the budget either way.
+fn stands(shown: &Proposal, new: &Proposal) -> bool {
+    let same = shown.kind.slot() == new.kind.slot() && shown.to == new.to;
+    let about_fit = |p: &Proposal| p.kind.slot() != Kind::Decrease.slot();
+    shown.from == new.from && (same || (about_fit(shown) && about_fit(new) && new.borderline_fit()))
 }
 
 fn event(group: &str, transition: &'static str, proposal: Proposal) -> Event {
@@ -955,7 +1078,7 @@ fn event(group: &str, transition: &'static str, proposal: Proposal) -> Event {
 #[cfg(test)]
 mod tests {
     use super::{
-        DAY_MS, GroupInput, HOUR_MS, Kind, LiveGroup, LivePressure, MaxChange, Run, Shadow,
+        Advisor, DAY_MS, GroupInput, HOUR_MS, Kind, LiveGroup, LivePressure, MaxChange, Run,
         Verdict, evaluate_group, flap_suppressed,
     };
 
@@ -1320,9 +1443,9 @@ mod tests {
     }
 
     #[test]
-    fn shadow_needs_sustained_evidence_and_backs_off_after_expiry() {
+    fn it_needs_sustained_evidence_and_expires_without_it() {
         let demand = queued(1, 20);
-        let mut shadow = Shadow::default();
+        let mut advisor = Advisor::default();
         let mut log = Vec::new();
         // Evidence present on even hours only for ten hours (a flapping signal), then
         // steadily, then gone, then back.
@@ -1349,7 +1472,7 @@ mod tests {
                 runs,
                 changes: &[],
             };
-            for e in shadow.evaluate(&[g], TOTAL, NOW + hour * HOUR_MS) {
+            for e in advisor.evaluate(&[g], TOTAL, NOW + hour * HOUR_MS) {
                 log.push((hour, e.transition, e.proposal.kind));
             }
         }
@@ -1358,14 +1481,158 @@ mod tests {
             [
                 (12, "suggest", Kind::Trial),
                 (15, "expire", Kind::Trial),
-                (39, "suggest", Kind::Trial),
+                (18, "suggest", Kind::Trial),
             ]
         );
     }
 
+    /// Evaluates group `g` at max `max` every hour; returns `(hour, event, kind)`.
+    fn hours(
+        advisor: &mut Advisor,
+        hours: std::ops::RangeInclusive<u64>,
+        max: u32,
+        runs: &[Run],
+    ) -> Vec<(u64, &'static str, Kind)> {
+        hours
+            .flat_map(|hour| {
+                let g = GroupInput {
+                    name: "g",
+                    max,
+                    runs: runs.iter().collect(),
+                    changes: &[],
+                };
+                let events = advisor.evaluate(&[g], TOTAL, NOW + hour * HOUR_MS);
+                events
+                    .into_iter()
+                    .map(move |e| (hour, e.transition, e.proposal.kind))
+            })
+            .collect()
+    }
+
+    fn restarted(advisor: &Advisor) -> Advisor {
+        serde_json::from_str(&serde_json::to_string(advisor).unwrap()).unwrap()
+    }
+
+    fn only_id(advisor: &Advisor) -> u64 {
+        let pending = advisor.pending();
+        assert_eq!(pending.len(), 1);
+        pending[0].id
+    }
+
     #[test]
-    fn live_stalls_twice_in_a_row_target_the_heaviest_group_at_its_limit() {
-        let mut shadow = Shadow::default();
+    fn dismissed_advice_stays_away_longer_each_time_even_across_restarts() {
+        let demand = queued(1, 20);
+        let mut advisor = Advisor::default();
+        let trial = |hour| vec![(hour, "suggest", Kind::Trial)];
+        assert_eq!(hours(&mut advisor, 0..=5, 1, &demand), trial(2));
+        let (_, away) = advisor
+            .dismiss(only_id(&advisor), NOW + 5 * HOUR_MS)
+            .unwrap();
+        assert_eq!(away, DAY_MS);
+
+        advisor = restarted(&advisor);
+        assert_eq!(hours(&mut advisor, 6..=28, 1, &demand), []);
+        assert_eq!(hours(&mut advisor, 29..=30, 1, &demand), trial(29));
+        let id = only_id(&advisor);
+        let (_, away) = advisor.dismiss(id, NOW + 30 * HOUR_MS).unwrap();
+        assert_eq!(away, 3 * DAY_MS);
+        assert!(advisor.dismiss(id, NOW).is_err(), "it's gone");
+    }
+
+    #[test]
+    fn dismissed_advice_returns_early_if_the_evidence_doubles() {
+        let demand = queued(1, 20);
+        let mut advisor = Advisor::default();
+        hours(&mut advisor, 0..=2, 1, &demand);
+        advisor
+            .dismiss(only_id(&advisor), NOW + 2 * HOUR_MS)
+            .unwrap();
+        let mut worse = demand;
+        for r in &mut worse {
+            r.enq -= 1_200_000;
+        }
+        assert_eq!(
+            hours(&mut advisor, 3..=8, 1, &worse),
+            [(5, "suggest", Kind::Trial)]
+        );
+    }
+
+    #[test]
+    fn a_dismissed_decrease_does_not_bounce_back() {
+        // Its slowdown is zero, so only the failures say how strong it is.
+        let failing = with_failures(0, 8);
+        let mut advisor = Advisor::default();
+        let first = hours(&mut advisor, 0..=2, 2, &failing);
+        assert_eq!(first, [(2, "suggest", Kind::Decrease)]);
+        advisor
+            .dismiss(only_id(&advisor), NOW + 2 * HOUR_MS)
+            .unwrap();
+        assert_eq!(hours(&mut advisor, 3..=20, 2, &failing), []);
+    }
+
+    #[test]
+    fn a_borderline_memory_fit_does_not_flip_flop() {
+        // Projected peak: the system's plus a 2 GiB run; the budget is 39.95 GiB.
+        let at = |sys: u64| {
+            let mut runs = queued(1, 20);
+            for r in &mut runs {
+                r.sys_mem_peak = Some(sys * GIB);
+            }
+            runs
+        };
+        let mut advisor = Advisor::default();
+        let first = hours(&mut advisor, 0..=2, 1, &at(37));
+        assert_eq!(first, [(2, "suggest", Kind::Trial)]);
+        // 41 GiB is over, but barely: hold on to the advice.
+        assert_eq!(hours(&mut advisor, 3..=12, 1, &at(39)), []);
+        // 47 GiB clearly doesn't fit.
+        assert_eq!(
+            hours(&mut advisor, 13..=20, 1, &at(45)),
+            [(14, "expire", Kind::Trial), (15, "suggest", Kind::Note)]
+        );
+        // A note gives way once there's clearly room, not before.
+        assert_eq!(hours(&mut advisor, 21..=30, 1, &at(37)), []);
+        assert_eq!(
+            hours(&mut advisor, 31..=33, 1, &at(20)),
+            [(32, "expire", Kind::Note), (33, "suggest", Kind::Trial)]
+        );
+    }
+
+    #[test]
+    fn evidence_does_not_count_while_the_server_was_down() {
+        let demand = queued(1, 20);
+        let mut advisor = Advisor::default();
+        assert_eq!(hours(&mut advisor, 0..=1, 1, &demand), []);
+        advisor = restarted(&advisor);
+        // Up again within the hour: the clock continues.
+        assert_eq!(hours(&mut advisor, 2..=2, 1, &demand).len(), 1);
+
+        let mut advisor = Advisor::default();
+        hours(&mut advisor, 0..=1, 1, &demand);
+        advisor = restarted(&advisor);
+        assert_eq!(
+            hours(&mut advisor, 40..=43, 1, &demand),
+            [(42, "suggest", Kind::Trial)]
+        );
+    }
+
+    #[test]
+    fn notes_cannot_be_accepted() {
+        let mut runs = queued(1, 20);
+        for r in &mut runs {
+            r.sys_mem_peak = Some(45 * GIB);
+        }
+        let mut advisor = Advisor::default();
+        hours(&mut advisor, 0..=2, 1, &runs);
+        let id = only_id(&advisor);
+        assert!(advisor.accept(id).unwrap_err().contains("dismiss"));
+        assert_eq!(only_id(&advisor), id, "still there");
+        assert!(advisor.dismiss(id, NOW).is_ok());
+    }
+
+    #[test]
+    fn lasting_live_stalls_target_the_heaviest_group_at_its_limit() {
+        let mut advisor = Advisor::default();
         let groups = [
             LiveGroup {
                 name: "a",
@@ -1390,10 +1657,14 @@ mod tests {
             mem_full_pct: Some(20.0),
             mem_level: None,
         };
-        assert_eq!(shadow.live(stalled, &groups, NOW), []);
-        assert_eq!(shadow.live(LivePressure::default(), &groups, NOW), []);
-        assert_eq!(shadow.live(stalled, &groups, NOW), []);
-        let events = shadow.live(stalled, &groups, NOW);
+        // One bad minute (docker-integration, 2026-12-23 23:04), then relief.
+        assert_eq!(advisor.live(stalled, &groups, NOW), []);
+        assert_eq!(advisor.live(stalled, &groups, NOW), []);
+        assert_eq!(advisor.live(LivePressure::default(), &groups, NOW), []);
+        for _ in 0..3 {
+            assert_eq!(advisor.live(stalled, &groups, NOW), []);
+        }
+        let events = advisor.live(stalled, &groups, NOW);
         let got: Vec<_> = events
             .iter()
             .map(|e| (e.group.as_str(), e.proposal.from, e.proposal.to))

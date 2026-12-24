@@ -177,7 +177,7 @@ async fn housekeeping(st: Shared) {
         s.tick(now);
         if n.is_multiple_of(30) {
             s.refresh_hist(now);
-            s.shadow_tick(now);
+            s.advisor_tick(now);
         }
         if n.is_multiple_of(3600) {
             s.prune(now);
@@ -387,15 +387,15 @@ fn dispatch(
         Req::Move { id, to } => Some(done(s.move_entry(&p.actor(), &id, to))),
         Req::Dashboard => Some(Resp::Dashboard(Box::new(s.dashboard()))),
         Req::Suggestions => Some(Resp::Suggestions {
-            items: s.suggestions.clone(),
+            items: s.suggestions(),
         }),
         Req::SuggestionAccept { id } => match s.accept_suggestion(&p.actor(), id) {
             Ok((key, old, new)) => Some(Resp::ConfigChanged { key, old, new }),
             Err(e) => err(e),
         },
-        Req::SuggestionDismiss { id } => Some(done(s.dismiss_suggestion(id))),
-        Req::ShadowLog { limit } => match s.shadow_log(limit) {
-            Ok(items) => Some(Resp::ShadowLog { items }),
+        Req::SuggestionDismiss { id } => Some(done(s.dismiss_suggestion(id, now_ms()))),
+        Req::SuggestionLog { limit } => match s.suggestion_log(limit) {
+            Ok(items) => Some(Resp::SuggestionLog { items }),
             Err(e) => err(e),
         },
         Req::Shutdown => Some(done(Ok(s.shutdown(&p.actor())))),

@@ -107,8 +107,8 @@ enum SuggestionCmd {
     Dismiss {
         id: u64,
     },
-    /// Show what the history-based advisor would have suggested (not applied)
-    Shadow {
+    /// Show past suggestions and what became of them
+    Log {
         /// How many recent events to show
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -142,7 +142,7 @@ fn main() {
                     None | Some(SuggestionCmd::List) => Req::Suggestions,
                     Some(SuggestionCmd::Accept { id }) => Req::SuggestionAccept { id },
                     Some(SuggestionCmd::Dismiss { id }) => Req::SuggestionDismiss { id },
-                    Some(SuggestionCmd::Shadow { limit }) => Req::ShadowLog { limit },
+                    Some(SuggestionCmd::Log { limit }) => Req::SuggestionLog { limit },
                 },
                 json,
             ),

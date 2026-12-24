@@ -63,7 +63,7 @@ pub enum Req {
     SuggestionDismiss {
         id: u64,
     },
-    ShadowLog {
+    SuggestionLog {
         limit: usize,
     },
     Shutdown,
@@ -125,8 +125,8 @@ pub enum Resp {
     Suggestions {
         items: Vec<Suggestion>,
     },
-    ShadowLog {
-        items: Vec<ShadowEvent>,
+    SuggestionLog {
+        items: Vec<SuggestionEvent>,
     },
     Dashboard(Box<Dashboard>),
 }
@@ -208,18 +208,21 @@ pub struct ConfigItem {
 pub struct Suggestion {
     pub id: u64,
     pub group: String,
+    /// `increase`, `trial`, `decrease`, or `note` (nothing to accept).
+    #[serde(default)]
+    pub kind: String,
     pub from: u32,
     pub to: u32,
     pub reason: String,
     pub created_ms: u64,
 }
 
-/// What the shadow advisor would have suggested, newest first.
+/// Something that happened to a suggestion.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct ShadowEvent {
+pub struct SuggestionEvent {
     pub ts_ms: u64,
     pub group: String,
-    /// `suggest`, `expire` or `obsolete`.
+    /// `suggest`, `accept`, `dismiss`, `expire` or `obsolete`.
     pub event: String,
     /// `increase`, `trial`, `decrease` or `note`.
     pub kind: String,

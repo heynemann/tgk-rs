@@ -6,7 +6,7 @@ use std::{
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use super::{
-    advisor::{self, GroupInput, LiveGroup, LivePressure, Run, Shadow},
+    advisor::{self, Advisor, GroupInput, LiveGroup, LivePressure, Run},
     db::{Db, EntryRow, GroupRow, HistStats, HistoryRow},
     pressure::{Pressure, Stalls},
     runstats::{Concurrency, Span, concurrency, job_key},
@@ -14,7 +14,7 @@ use super::{
 use crate::{
     proto::{
         AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, KickReason, LoadSample, Resp,
-        ShadowEvent, Suggestion,
+        Suggestion, SuggestionEvent,
     },
     util::{count_f64, fmt_duration, now_ms, parse_duration, valid_group},
 };
@@ -178,9 +178,7 @@ pub struct State {
     pub entries: HashMap<String, Entry>,
     pub groups: BTreeMap<String, Group>,
     settings: BTreeMap<&'static str, u64>,
-    /// Empty while the advisor runs in shadow mode; it fills this after the cut-over.
-    pub suggestions: Vec<Suggestion>,
-    shadow: Shadow,
+    advisor: Advisor,
     pub sys: VecDeque<SysSample>,
     pub ncpu: usize,
     pub total_mem: u64,
@@ -271,8 +269,7 @@ impl State {
             entries: HashMap::new(),
             groups: BTreeMap::new(),
             settings: SETTINGS.into_iter().collect(),
-            suggestions: Vec::new(),
-            shadow: Shadow::default(),
+            advisor: Advisor::default(),
             sys: VecDeque::new(),
             ncpu: 1,
             total_mem: 0,
@@ -295,6 +292,12 @@ impl State {
             st.groups.insert(g.name, group);
         }
         st.restore_entries(now);
+        if let Some(saved) = db_ok(headless, st.db.advisor_state()).flatten() {
+            match serde_json::from_str(&saved) {
+                Ok(advisor) => st.advisor = advisor,
+                Err(e) => st.log(&format!("forgot past suggestions: {e}")),
+            }
+        }
         if let Some(n) = db_ok(headless, st.db.backfill()).filter(|n| *n > 0) {
             st.log(&format!("backfilled run statistics for {n} history rows"));
         }
@@ -521,7 +524,7 @@ impl State {
         };
         db_ok(self.headless, self.db.insert_history(&row));
         db_ok(self.headless, self.db.delete_entry(id));
-        self.shadow.on_finish(&e.group);
+        self.advisor.on_finish(&e.group);
         let exit = code.map(|c| format!(" (exit {c})")).unwrap_or_default();
         self.log(&format!("{}: {id} {outcome}{exit}", e.group));
         self.schedule();
@@ -821,11 +824,12 @@ impl State {
             ),
         };
         self.persist_group(name);
-        if matches!(change, GroupChange::Pinned(true))
-            && let Some(e) = self.shadow.forget(name)
-        {
-            self.record_shadow(now_ms(), &e);
-        }
+        let dropped = match change {
+            GroupChange::Pinned(true) => self.advisor.forget(name),
+            GroupChange::Max(max) => self.advisor.limit_changed(name, max),
+            _ => None,
+        };
+        self.save_advisor(now_ms(), dropped.as_slice());
         Ok((old, new))
     }
 
@@ -870,24 +874,37 @@ impl State {
         actor: &str,
         id: u64,
     ) -> Result<(String, String, String), String> {
-        let s = self.take_suggestion(id)?;
-        let key = format!("group.{}.max", s.group);
-        let (old, new) = self.config_set(actor, &key, &s.to.to_string())?;
+        let accepted = self.advisor.accept(id)?;
+        let key = format!("group.{}.max", accepted.group);
+        let to = accepted.proposal.to.to_string();
+        self.save_advisor(now_ms(), &[accepted]);
+        let (old, new) = self.config_set(actor, &key, &to)?;
         Ok((key, old, new))
     }
 
-    pub fn dismiss_suggestion(&mut self, id: u64) -> Result<String, String> {
-        self.take_suggestion(id)?;
-        Ok(format!("dismissed suggestion #{id}"))
+    pub fn dismiss_suggestion(&mut self, id: u64, now: u64) -> Result<String, String> {
+        let (dismissed, away) = self.advisor.dismiss(id, now)?;
+        self.save_advisor(now, &[dismissed]);
+        Ok(format!(
+            "dismissed suggestion #{id} for {}, unless its evidence doubles or the limit changes",
+            fmt_duration(away)
+        ))
     }
 
-    fn take_suggestion(&mut self, id: u64) -> Result<Suggestion, String> {
-        let idx = self
-            .suggestions
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| format!("no suggestion #{id}"))?;
-        Ok(self.suggestions.remove(idx))
+    pub fn suggestions(&self) -> Vec<Suggestion> {
+        self.advisor
+            .pending()
+            .into_iter()
+            .map(|p| Suggestion {
+                id: p.id,
+                group: p.group.to_string(),
+                kind: p.proposal.kind.as_str().to_string(),
+                from: p.proposal.from,
+                to: p.proposal.to,
+                reason: p.proposal.why(),
+                created_ms: p.created_ms,
+            })
+            .collect()
     }
 
     pub fn tick(&mut self, now: u64) {
@@ -951,6 +968,8 @@ impl State {
             .collect();
         for name in idle {
             self.groups.remove(&name);
+            let dropped = self.advisor.forget(&name);
+            self.save_advisor(now, dropped.as_slice());
             db_ok(self.headless, self.db.delete_group(&name));
             self.log(&format!("group {name} pruned (idle)"));
         }
@@ -993,9 +1012,9 @@ impl State {
         }
     }
 
-    /// Runs the shadow advisor: the live safety path every call, and the run-history
-    /// rules for groups that are due. Logs what it would suggest; changes nothing.
-    pub fn shadow_tick(&mut self, now: u64) {
+    /// Runs the advisor: the live safety path every call, and the run-history rules for
+    /// groups that are due. Only suggests; limits change when the user accepts.
+    pub fn advisor_tick(&mut self, now: u64) {
         if self.total_mem == 0 {
             return;
         }
@@ -1016,15 +1035,16 @@ impl State {
                 }
             })
             .collect();
-        let mut events = self.shadow.live(self.live_pressure(now), &live, now);
+        let mut events = self.advisor.live(self.live_pressure(now), &live, now);
         drop(live);
         let due: Vec<(&String, u32)> = self
             .groups
             .iter()
-            .filter(|(name, g)| !g.pinned && self.shadow.due(name, now))
+            .filter(|(name, g)| !g.pinned && self.advisor.due(name, now))
             .map(|(name, g)| (name, g.max))
             .collect();
-        if !due.is_empty() {
+        let evaluated = !due.is_empty();
+        if evaluated {
             let since = now.saturating_sub(advisor::LOOKBACK_MS);
             let runs = db_ok(self.headless, self.db.advisor_runs(since)).unwrap_or_default();
             let changes = db_ok(self.headless, self.db.max_changes(since)).unwrap_or_default();
@@ -1041,17 +1061,27 @@ impl State {
                     changes: changes.get(name).map_or(&[], Vec::as_slice),
                 })
                 .collect();
-            events.extend(self.shadow.evaluate(&inputs, self.total_mem, now));
+            events.extend(self.advisor.evaluate(&inputs, self.total_mem, now));
         }
-        for e in events {
-            self.record_shadow(now, &e);
+        if evaluated || !events.is_empty() {
+            self.save_advisor(now, &events);
         }
     }
 
-    fn record_shadow(&self, now: u64, e: &advisor::Event) {
-        let summary = e.proposal.summary(&e.group);
-        self.log(&format!("shadow {}: {summary}", e.transition));
-        db_ok(self.headless, self.db.insert_shadow(now, e, &summary));
+    /// Logs what happened to suggestions and saves the advisor's state.
+    fn save_advisor(&self, now: u64, events: &[advisor::Event]) {
+        for e in events {
+            let summary = e.proposal.summary(&e.group);
+            self.log(&format!("suggestion {}: {summary}", e.transition));
+            db_ok(
+                self.headless,
+                self.db.insert_suggestion_event(now, e, &summary),
+            );
+        }
+        match serde_json::to_string(&self.advisor) {
+            Ok(state) => drop(db_ok(self.headless, self.db.save_advisor_state(&state))),
+            Err(e) => self.log(&format!("cannot save suggestions: {e}")),
+        }
     }
 
     fn live_pressure(&self, now: u64) -> LivePressure {
@@ -1072,8 +1102,8 @@ impl State {
         }
     }
 
-    pub fn shadow_log(&self, limit: usize) -> Result<Vec<ShadowEvent>, String> {
-        self.db.recent_shadow(limit).map_err(|e| e.to_string())
+    pub fn suggestion_log(&self, limit: usize) -> Result<Vec<SuggestionEvent>, String> {
+        self.db.suggestion_log(limit).map_err(|e| e.to_string())
     }
 
     pub fn dashboard(&self) -> Dashboard {
@@ -1091,7 +1121,7 @@ impl State {
             swap: self.sys.back().map(|s| s.swap),
             ncpu: self.ncpu,
             total_mem: self.total_mem,
-            suggestions: self.suggestions.clone(),
+            suggestions: self.suggestions(),
             audit: self.audit.iter().take(DASHBOARD_AUDIT).cloned().collect(),
             toast: self.toast.as_ref().map(|(m, _)| m.clone()),
             settings: SETTINGS
@@ -1227,9 +1257,9 @@ mod tests {
         st
     }
 
-    /// Shadow log, oldest first, as `event kind`.
-    fn shadow_events(st: &State) -> Vec<String> {
-        let log = st.shadow_log(10).unwrap();
+    /// Suggestion log, oldest first, as `event kind`.
+    fn logged(st: &State) -> Vec<String> {
+        let log = st.suggestion_log(10).unwrap();
         log.into_iter()
             .rev()
             .map(|e| format!("{} {}", e.event, e.kind))
@@ -1239,7 +1269,7 @@ mod tests {
     fn tick_hours(st: &mut State, hours: std::ops::RangeInclusive<u64>) {
         let now = now_ms();
         for hour in hours {
-            st.shadow_tick(now + hour * HOUR);
+            st.advisor_tick(now + hour * HOUR);
         }
     }
 
@@ -1249,16 +1279,73 @@ mod tests {
         let mut st = state_with_queued_runs(&dir, HOUR);
         st.config_set("test", "group.g.pinned", "true").unwrap();
         tick_hours(&mut st, 0..=4);
-        assert_eq!(shadow_events(&st), [""; 0]);
+        assert_eq!(logged(&st), [""; 0]);
 
         st.config_set("test", "group.g.pinned", "false").unwrap();
         tick_hours(&mut st, 5..=7);
-        assert_eq!(shadow_events(&st), ["suggest trial"]);
+        assert_eq!(logged(&st), ["suggest trial"]);
 
         st.config_set("test", "group.g.pinned", "true").unwrap();
         tick_hours(&mut st, 8..=12);
         // Pinning logs at the real time, before the simulated ticks.
-        assert_eq!(shadow_events(&st), ["obsolete trial", "suggest trial"]);
+        assert_eq!(logged(&st), ["obsolete trial", "suggest trial"]);
+    }
+
+    fn reopened(dir: &tempfile::TempDir) -> State {
+        let mut st = State::load(Db::open(&dir.path().join("state.db")).unwrap(), false);
+        st.total_mem = 47 << 30;
+        st
+    }
+
+    #[test]
+    fn suggestions_survive_a_restart_and_can_be_accepted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state_with_queued_runs(&dir, HOUR);
+        tick_hours(&mut st, 0..=2);
+        let before = st.suggestions();
+        assert_eq!(before.len(), 1);
+        assert_eq!((before[0].from, before[0].to), (1, 2));
+        drop(st);
+
+        let mut st = reopened(&dir);
+        assert_eq!(st.suggestions()[0].id, before[0].id);
+        assert_eq!(
+            st.config_get("group.g.max").unwrap(),
+            "1",
+            "only a suggestion"
+        );
+        st.accept_suggestion("test", before[0].id).unwrap();
+        assert_eq!(st.config_get("group.g.max").unwrap(), "2");
+        assert!(st.suggestions().is_empty());
+        assert!(st.accept_suggestion("test", before[0].id).is_err());
+        drop(st);
+        assert!(reopened(&dir).suggestions().is_empty());
+    }
+
+    #[test]
+    fn dismissed_suggestions_stay_dismissed_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state_with_queued_runs(&dir, HOUR);
+        tick_hours(&mut st, 0..=2);
+        let id = st.suggestions()[0].id;
+        let reply = st.dismiss_suggestion(id, now_ms() + 2 * HOUR).unwrap();
+        assert!(reply.contains("for 1d"), "{reply}");
+        drop(st);
+        let mut st = reopened(&dir);
+        tick_hours(&mut st, 3..=20);
+        assert!(st.suggestions().is_empty());
+        assert_eq!(st.config_get("group.g.max").unwrap(), "1");
+    }
+
+    #[test]
+    fn changing_the_limit_yourself_clears_the_suggestion_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state_with_queued_runs(&dir, HOUR);
+        tick_hours(&mut st, 0..=2);
+        st.config_set("test", "group.g.max", "1").unwrap();
+        assert_eq!(st.suggestions().len(), 1, "same value, same advice");
+        st.config_set("test", "group.g.max", "3").unwrap();
+        assert!(st.suggestions().is_empty());
     }
 
     #[test]
@@ -1276,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_advisor_only_looks_back_seven_days() {
+    fn advisor_only_looks_back_seven_days() {
         for (age, expected) in [
             (6 * 24 * HOUR, &["suggest trial"][..]),
             (7 * 24 * HOUR + 60_000, &[]),
@@ -1284,7 +1371,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut st = state_with_queued_runs(&dir, age);
             tick_hours(&mut st, 0..=2);
-            assert_eq!(shadow_events(&st), expected);
+            assert_eq!(logged(&st), expected);
         }
     }
 

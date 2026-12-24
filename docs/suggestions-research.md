@@ -278,7 +278,7 @@ local resource pools (Appendix C §7.7).
 
 | Mechanism | Rule | Anchored on |
 |---|---|---|
-| Sustained evidence | A rule must hold at every evaluation for ≥ 2 h spanning ≥ 3 busy periods before a suggestion appears. Hard pressure: 2 consecutive evaluations. | HPA stabilization window; Borgmon ≥ 2 cycles; SRE 1/12 multi-window |
+| Sustained evidence | A rule must hold at every evaluation for ≥ 2 h spanning ≥ 3 busy periods before a suggestion appears. Memory stalling right now: 4 checks in a row, 30 s apart. | HPA stabilization window; Borgmon ≥ 2 cycles; SRE 1/12 multi-window |
 | Settle | After **any** change to `max` (accepted, manual, CLI), the group's evidence restarts. No routine suggestion until ≥ 10 runs completed at the new value (cap 7 d → "inconclusive"). | GCP 24 h; VPA 12 h dwell |
 | Direction lock | No opposite-direction routine suggestion until the change is verified (§5.5). The safety path and the revert verdict are the only exceptions. | HPA no-flip rule |
 | Dismiss memory | Store `(group, direction, to, evidence snapshot)`. Re-suggest only if the evidence doubles (e.g. wait/day ≥ 2×), `max` changes, or the backoff expires: 1 d → 3 d → 7 d. | RFC 2439; Ancker 2017; Azure postpone |
@@ -357,12 +357,9 @@ recorded history (the harness behind §1.2/§1.4, ported to a Rust test fixture)
    deltas. Instead of root-only cumulative counters on the 2 s tick, the CLI reports
    the child's CPU time from `wait4` rusage at exit, which includes every reaped
    descendant however short-lived; the all-process refresh stays for the live display.
-2. **Shadow mode.** *Done* (`src/server/advisor.rs`). Run the new evaluator and log
-   would-be suggestions with evidence, without showing them. The old rules ran
-   alongside it in 0.3.0 and were removed in 0.3.1, so nothing is suggested live. This
-   is RFC 7196's "calculate but do not damp". Events go to the server log and the
-   `shadow` table; `tgk suggestions shadow` lists them. Differences from §5.3–§5.4,
-   all because nothing in shadow mode is accepted or dismissed:
+2. **Shadow mode.** *Done*, 0.3.0 to 0.4.0. Run the new evaluator and log would-be
+   suggestions with evidence, without showing them: RFC 7196's "calculate but do not
+   damp". The old rules were removed in 0.3.1. Real data changed three rules:
    - *Memory envelope:* one more run fits if P90 of (system memory peak of a run at the
      limit + peak of any run of the group), over all pairs, stays under 0.85 × RAM. The
      measured system peak already contains the baseline, Docker, the IDE and other
@@ -371,19 +368,22 @@ recorded history (the harness behind §1.2/§1.4, ported to a Rust test fixture)
      one. Backtest on docker-integration, predicting two at once from 131 runs at max 1:
      48 GiB with the old sum, P50 21.6 / P90 36.1 GiB with the mix, and P50 21.0 / P90
      27.7 / max 34.8 GiB measured over 125 overlapping runs.
-   - *Dismiss memory* is driven by expiry: an ignored suggestion that expires backs
-     its direction off 1 d → 3 d → 7 d unless the evidence doubles or `max` changes.
+   - *Failures* are judged by back-to-back runs, not rates, and *OOM kills* count only
+     when the machine was nearly out of memory (§5.3).
+   - *Memory stalling right now* has to last 4 checks (about 2 minutes), not 2: a one
+     minute stall at 11% on 2026-12-23 would have halved docker-integration's limit
+     while it queued for hours.
+3. **Cut over.** *Done* in 0.5.0 (`src/server/advisor.rs`). The rules feed the live
+   suggestions, and their state is saved in SQLite, so a restart keeps pending and
+   dismissed suggestions and the 2 h evidence clock (unless the server was down for
+   more than 2 h). As in §5.4, except:
    - *Direction lock* is the settle rule (≥ 10 runs at a new `max`, capped at 7 d);
      post-change verification and revert verdicts wait for phase 4.
-   - Evaluation state (sustained candidates, backoff) lives in memory, so a server
-     restart restarts the 2 h sustain clock; settle and flap damping read the audit
-     log and survive restarts.
-   - Replayed over the §1 history (with `sys_mem_peak` reconstructed as 10 GiB plus
-     overlapping runs' peaks), it makes no limit changes and one note:
-     docker-integration queues but one more run would not fit in memory.
-3. **Cut over.** Feed the §5.3 rules into the live suggestions, with §5.4 state
-   persisted in SQLite so a restart doesn't forget dismissals. The old rules and their
-   thresholds are already gone.
+   - *Dead band:* a pending "one more fits" or "wouldn't fit" stands while the
+     projection is within 5% of the budget, so a borderline group doesn't alternate.
+   - *Notes* explain why a queueing group should stay as it is. They can only be
+     dismissed, and give way to advice the user can act on.
+   - Replayed over 30 h of real use: 480 evaluations, 4 events, no reversal.
 4. **Lifecycle and UX.** Snooze, dismiss reasons, the `?` pane, verification and
    revert verdicts, and acceptance-rate tracking per rule (target ≈ 60% accepted,
    Bates 2003).

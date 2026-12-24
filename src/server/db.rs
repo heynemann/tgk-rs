@@ -7,7 +7,7 @@ use super::{
     pressure::Stalls,
     runstats::{Concurrency, Span, concurrency, job_key},
 };
-use crate::proto::{AuditEntry, ShadowEvent};
+use crate::proto::{AuditEntry, SuggestionEvent};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -49,7 +49,11 @@ CREATE TABLE IF NOT EXISTS history (
 );
 CREATE INDEX IF NOT EXISTS history_grp_ended ON history (grp, ended_ms);
 CREATE INDEX IF NOT EXISTS history_ended ON history (ended_ms);
-CREATE TABLE IF NOT EXISTS shadow (
+CREATE TABLE IF NOT EXISTS advisor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS suggestion_log (
     ts_ms INTEGER NOT NULL,
     grp TEXT NOT NULL,
     event TEXT NOT NULL,
@@ -187,6 +191,16 @@ fn percentile(sorted: &[u64], p: usize) -> Option<u64> {
 impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let c = Connection::open(path)?;
+        // Its name while suggestions were only logged (0.3.0 to 0.4.0).
+        let trial_log: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'shadow')
+                    AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'suggestion_log')",
+            [],
+            |r| r.get(0),
+        )?;
+        if trial_log {
+            c.execute_batch("ALTER TABLE shadow RENAME TO suggestion_log")?;
+        }
         c.execute_batch(SCHEMA)?;
         let db = Db(c);
         db.migrate()?;
@@ -363,12 +377,33 @@ impl Db {
         .collect()
     }
 
-    pub fn insert_shadow(&self, ts_ms: u64, e: &Event, summary: &str) -> rusqlite::Result<()> {
+    pub fn advisor_state(&self) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row("SELECT state FROM advisor", [], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn save_advisor_state(&self, state: &str) -> rusqlite::Result<()> {
+        self.0
+            .execute(
+                "INSERT INTO advisor (id, state) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET state = ?1",
+                [state],
+            )
+            .map(drop)
+    }
+
+    pub fn insert_suggestion_event(
+        &self,
+        ts_ms: u64,
+        e: &Event,
+        summary: &str,
+    ) -> rusqlite::Result<()> {
         let p = &e.proposal;
         let evidence = serde_json::to_string(&p.evidence).unwrap_or_default();
         self.0
             .execute(
-                "INSERT INTO shadow
+                "INSERT INTO suggestion_log
                  (ts_ms, grp, event, kind, from_max, to_max, rule, summary, evidence)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
@@ -386,14 +421,14 @@ impl Db {
             .map(drop)
     }
 
-    pub fn recent_shadow(&self, limit: usize) -> rusqlite::Result<Vec<ShadowEvent>> {
+    pub fn suggestion_log(&self, limit: usize) -> rusqlite::Result<Vec<SuggestionEvent>> {
         let mut st = self.0.prepare(
             "SELECT ts_ms, grp, event, kind, from_max, to_max, rule, summary, evidence
-             FROM shadow ORDER BY ts_ms DESC, rowid DESC LIMIT ?1",
+             FROM suggestion_log ORDER BY ts_ms DESC, rowid DESC LIMIT ?1",
         )?;
         st.query_map([limit], |r| {
             let evidence: String = r.get(8)?;
-            Ok(ShadowEvent {
+            Ok(SuggestionEvent {
                 ts_ms: r.get(0)?,
                 group: r.get(1)?,
                 event: r.get(2)?,
@@ -648,7 +683,7 @@ impl Db {
         self.0
             .execute("DELETE FROM history WHERE ended_ms < ?1", [before_ms])?;
         self.0
-            .execute("DELETE FROM shadow WHERE ts_ms < ?1", [before_ms])?;
+            .execute("DELETE FROM suggestion_log WHERE ts_ms < ?1", [before_ms])?;
         self.0
             .execute("DELETE FROM audit WHERE ts_ms < ?1", [before_ms])
             .map(drop)
@@ -663,7 +698,7 @@ mod tests {
     use crate::server::advisor::{Event, Evidence, Kind, Proposal};
 
     #[test]
-    fn shadow_log_reads_back_newest_first_with_evidence() {
+    fn suggestion_log_reads_back_newest_first_with_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let event = |transition, to| Event {
@@ -673,7 +708,7 @@ mod tests {
                 kind: Kind::Trial,
                 from: 1,
                 to,
-                rule: "runs queue",
+                rule: "runs queue".into(),
                 urgent: false,
                 evidence: Evidence {
                     runs: 20,
@@ -682,11 +717,11 @@ mod tests {
                 },
             },
         };
-        db.insert_shadow(100, &event("suggest", 2), "first")
+        db.insert_suggestion_event(100, &event("suggest", 2), "first")
             .unwrap();
-        db.insert_shadow(200, &event("expire", 2), "second")
+        db.insert_suggestion_event(200, &event("expire", 2), "second")
             .unwrap();
-        let log = db.recent_shadow(10).unwrap();
+        let log = db.suggestion_log(10).unwrap();
         let got: Vec<_> = log
             .iter()
             .map(|e| {
@@ -707,7 +742,26 @@ mod tests {
             ]
         );
         assert_eq!(log[0].evidence["wait_min_per_day"], 42.5);
-        assert_eq!(db.recent_shadow(1).unwrap().len(), 1);
+        assert_eq!(db.suggestion_log(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn keeps_the_log_from_when_suggestions_were_on_trial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE shadow (ts_ms INTEGER, grp TEXT, event TEXT, kind TEXT,
+                 from_max INTEGER, to_max INTEGER, rule TEXT, summary TEXT, evidence TEXT);
+             INSERT INTO shadow VALUES (5, 'g', 'suggest', 'note', 1, 1, 'r', 'old', '{}');",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let log = Db::open(&path).unwrap().suggestion_log(10).unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].summary, "old");
+        }
     }
 
     #[test]

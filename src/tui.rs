@@ -1048,16 +1048,14 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 }
 
 fn suggestion_item(s: &Suggestion, width: usize) -> ListItem<'static> {
-    let direction = if s.to > s.from {
-        "▲ more"
-    } else {
-        "▼ less"
+    let Suggestion { id, group, .. } = s;
+    let head = match s.kind.as_str() {
+        "note" => format!("#{id} {group} keep {}", s.from),
+        "trial" => format!("#{id} {group} {} → {} (▲ try)", s.from, s.to),
+        _ if s.to > s.from => format!("#{id} {group} {} → {} (▲ more)", s.from, s.to),
+        _ => format!("#{id} {group} {} → {} (▼ less)", s.from, s.to),
     };
-    let head = Line::from(format!(
-        "#{} {} {} → {} ({direction})",
-        s.id, s.group, s.from, s.to
-    ))
-    .bold();
+    let head = Line::from(head).bold();
     let reason = wrap_words(&s.reason, width)
         .into_iter()
         .map(|l| Line::from(l).fg(Color::Gray));
@@ -1068,8 +1066,8 @@ fn draw_suggestions(f: &mut Frame, app: &App, view: &View, area: Rect) {
     let block = panel("Suggestions", false);
     if view.suggestions.is_empty() {
         let empty = Paragraph::new(vec![
-            Line::from("Suggestions are off while tgk learns from your runs.").fg(MUTED),
-            Line::from("See its trial log: tgk suggestions shadow").fg(MUTED),
+            Line::from("No suggestions.").fg(MUTED),
+            Line::from("tgk suggests a limit once your runs back it for 2 hours.").fg(MUTED),
         ])
         .wrap(Wrap { trim: false })
         .block(block);
@@ -1093,7 +1091,13 @@ fn draw_suggestions(f: &mut Frame, app: &App, view: &View, area: Rect) {
         list_area,
         &mut ListState::default().with_selected(Some(app.suggestion)),
     );
-    let keys = Paragraph::new("[a] accept  [d] dismiss  [n] next").fg(ACCENT);
+    let selected = view.suggestions.get(app.suggestion);
+    let keys = if selected.is_some_and(|s| s.kind == "note") {
+        "[d] dismiss  [n] next"
+    } else {
+        "[a] accept  [d] dismiss  [n] next"
+    };
+    let keys = Paragraph::new(keys).fg(ACCENT);
     f.render_widget(keys, hint);
 }
 

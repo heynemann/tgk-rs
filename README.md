@@ -222,7 +222,7 @@ tgk suggestions
 | Remove a waiting run or stop a running one | `tgk kick <entry-id>` |
 | Apply a suggested limit | `tgk suggestions accept <id>` |
 | Dismiss a suggestion | `tgk suggestions dismiss <id>` |
-| See what the history-based advisor would suggest (shadow mode, not applied) | `tgk suggestions shadow` |
+| See past suggestions and what became of them | `tgk suggestions log` |
 
 Press `h` in the dashboard to see changes made there or from the CLI, including the process ID, command line and working directory. See the [admin reference](skills/tgk/references/admin.md) for JSON fields and examples.
 
@@ -253,7 +253,7 @@ Durations accept `1500ms`, `30s`, `5m`, `1h` and `2d`. A bare number means secon
 - **A connection holds a slot.** If the CLI dies, the kernel closes its socket and the server frees the slot. No stale lock files.
 - **Kicks target the process group.** Children and grandchildren in that group get the signal too.
 - **Queues survive restarts.** The server stores entries in SQLite. Clients reconnect with their entry IDs to reclaim running slots and queue positions within the reclaim window.
-- **Suggestions are off for now.** The old rules flip-flopped, so they're gone. Their replacement decides from up to seven days of finished runs, and for now only logs what it would suggest. See that log with `tgk suggestions shadow`.
+- **Suggestions come from your own runs.** The server looks at up to seven days of finished runs and suggests a higher limit when runs keep waiting and one more should fit in memory, or a lower one when overlapping runs hit memory pressure, slow each other down or fail more. The evidence has to hold for two hours first; only memory that keeps stalling is reported sooner. A dismissed suggestion stays away for a day, then three, then seven, unless its evidence doubles or you change the limit. Pin a group to get none.
 
 <details>
 <summary>Database and socket locations</summary>

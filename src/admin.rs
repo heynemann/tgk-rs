@@ -42,19 +42,19 @@ pub fn request(req: &Req, json: bool) -> i32 {
         }
         Resp::ConfigChanged { key, old, new } => println!("{key}: {old} → {new}"),
         Resp::Done { message } => println!("{message}"),
-        Resp::Suggestions { items } if items.is_empty() => println!(
-            "no suggestions: off while tgk learns from your runs (see `tgk suggestions shadow`)"
-        ),
+        Resp::Suggestions { items } if items.is_empty() => println!("no suggestions"),
         Resp::Suggestions { items } => {
             for s in items {
-                println!(
-                    "#{} {}: max {} → {} ({})",
-                    s.id, s.group, s.from, s.to, s.reason
-                );
+                let advice = if s.kind == "note" {
+                    format!("keep max {}", s.from)
+                } else {
+                    format!("max {} → {}", s.from, s.to)
+                };
+                println!("#{} {}: {advice} ({})", s.id, s.group, s.reason);
             }
         }
-        Resp::ShadowLog { items } if items.is_empty() => println!("no shadow suggestions yet"),
-        Resp::ShadowLog { items } => {
+        Resp::SuggestionLog { items } if items.is_empty() => println!("no suggestions yet"),
+        Resp::SuggestionLog { items } => {
             let now = now_ms();
             for e in items {
                 let ago = fmt_elapsed(now.saturating_sub(e.ts_ms));

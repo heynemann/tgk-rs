@@ -148,10 +148,10 @@ Containers started via the Docker daemon only show up in system totals.
 ## Suggestions
 
 Decided from up to 7 days of finished runs; rules, evidence and rollout are in
-[suggestions-research.md](suggestions-research.md). Currently in shadow mode: nothing
-is suggested live, and `tgk suggestions shadow` lists what would have been. Never
-auto-applied: once live, accept or dismiss from the TUI (`a`/`d`) or
-`tgk suggestions accept|dismiss <id>`.
+[suggestions-research.md](suggestions-research.md). Never auto-applied: accept or
+dismiss from the TUI (`a`/`d`) or `tgk suggestions accept|dismiss <id>`. The advisor's
+state (pending, dismissed, evidence clock) is one JSON row in `advisor`, so restarts
+don't forget it; `suggestion_log` keeps what happened (`tgk suggestions log`).
 
 ## TUI
 
