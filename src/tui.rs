@@ -23,7 +23,7 @@ use crate::{
     conn::{Conn, no_server_message},
     proto::{AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, Req, Resp, Suggestion},
     server::daemon,
-    util::{fmt_bytes, fmt_duration, fmt_elapsed, now_ms},
+    util::{clip, fmt_bytes, fmt_duration, fmt_elapsed, now_ms, one_line},
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -39,6 +39,7 @@ const MARQUEE_STEP: Duration = Duration::from_millis(250);
 const MARQUEE_PAUSE_FRAMES: usize = 4;
 const FLASH_FOR: Duration = Duration::from_secs(4);
 const TOAST_MAX_WIDTH: u16 = 64;
+const TOAST_MAX_CHARS: usize = 240;
 const WIDE_LAYOUT: u16 = 140;
 const SIDE_WIDTH: u16 = 40;
 const SYSTEM_HEIGHT: u16 = 13;
@@ -629,7 +630,7 @@ impl App {
             "Remove waiting"
         };
         self.overlay = Overlay::Confirm {
-            msg: format!("{what} `{}`?", e.command),
+            msg: format!("{what} `{}`?", clip(&one_line(&e.command), 100)),
             action: Action::Kick(e.id.clone()),
         };
     }
@@ -745,6 +746,7 @@ fn draw_toast(f: &mut Frame, app: &App, view: &View, main: Rect) {
     else {
         return;
     };
+    let msg = clip(&one_line(msg), TOAST_MAX_CHARS);
     let width = (u16_len(msg.chars().count()) + 4)
         .min(TOAST_MAX_WIDTH)
         .min(main.width.saturating_sub(2));
@@ -766,7 +768,9 @@ fn draw_toast(f: &mut Frame, app: &App, view: &View, main: Rect) {
         .border_style(Style::new().fg(color))
         .padding(Padding::horizontal(1));
     f.render_widget(
-        Paragraph::new(msg).wrap(Wrap { trim: true }).block(block),
+        Paragraph::new(msg.as_str())
+            .wrap(Wrap { trim: true })
+            .block(block),
         area,
     );
 }
@@ -893,7 +897,7 @@ fn draw_entries(f: &mut Frame, app: &App, view: &View, area: Rect) {
     };
     let rows = g.entries.iter().map(|e| {
         let short_id = &e.id[e.id.len().saturating_sub(8)..];
-        let command = fit(&e.command, command_width);
+        let command = fit(&one_line(&e.command), command_width);
         let cwd = fit(&e.cwd, cwd_width);
         Row::new(vec![
             entry_state(e),
@@ -1222,7 +1226,7 @@ fn draw_history(f: &mut Frame, view: &View, scroll: usize) {
         Row::new([
             Cell::from(format!("{} ago", fmt_elapsed(now.saturating_sub(a.ts_ms)))).fg(MUTED),
             Cell::from(a.key.clone()).bold(),
-            Cell::from(format!("{} → {}", a.old, a.new)),
+            Cell::from(one_line(&format!("{} → {}", a.old, a.new))),
             Cell::from(a.actor.clone()).fg(MUTED),
         ])
     });

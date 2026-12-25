@@ -5,7 +5,7 @@ use crate::{
     proto::{GroupStatus, Req, Resp},
     run::EXIT_TGK,
     server::server_running,
-    util::{fmt_bytes, fmt_duration, fmt_elapsed, now_ms},
+    util::{clip, fmt_bytes, fmt_duration, fmt_elapsed, now_ms, one_line},
 };
 
 pub fn request(req: &Req, json: bool) -> i32 {
@@ -119,6 +119,9 @@ fn opt(v: Option<u64>, f: fn(u64) -> String) -> String {
     v.map_or("-".into(), f)
 }
 
+/// Longest command `tgk status` prints; `--json` has all of it.
+const COMMAND_WIDTH: usize = 160;
+
 fn print_status(groups: &[GroupStatus]) {
     if groups.is_empty() {
         println!("no groups yet; run `tgk --group <name> <command>` to create one");
@@ -175,7 +178,10 @@ fn print_status(groups: &[GroupStatus]) {
             };
             println!(
                 "  {}  {state:<18} pid {:<7} {}  ({}){orphan}",
-                e.id, e.cli_pid, e.command, e.cwd
+                e.id,
+                e.cli_pid,
+                clip(&one_line(&e.command), COMMAND_WIDTH),
+                e.cwd
             );
         }
     }

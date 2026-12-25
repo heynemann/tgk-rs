@@ -87,6 +87,20 @@ pub fn valid_group(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// Text for one row: line breaks, tabs and runs of spaces become single spaces.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// At most `max` characters, the last one `…` if anything was cut.
+pub fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
 pub fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
@@ -119,6 +133,20 @@ mod tests {
         assert_eq!(fmt_duration(90_000), "90s");
         assert_eq!(fmt_duration(1500), "1500ms");
         assert_eq!(fmt_elapsed(241_000), "4m01s");
+    }
+
+    #[test]
+    fn multi_line_commands_fit_a_row() {
+        let command = "gh release edit v1 --notes '**Fix**\n\n- one\n\t- two'";
+        let line = one_line(command);
+        assert_eq!(line, "gh release edit v1 --notes '**Fix** - one - two'");
+        assert_eq!(clip(&line, 200), line);
+        assert_eq!(clip("ação longa", 5), "ação…");
+        assert_eq!(
+            clip("ação longa", 6),
+            "ação…",
+            "no space before the ellipsis"
+        );
     }
 
     #[test]
