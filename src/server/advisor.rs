@@ -602,7 +602,7 @@ pub fn evaluate_group(g: &GroupInput, total_mem: u64, now: u64) -> Verdict {
         }
     }
     ev.wait_min_per_day = Some(wait_per_day);
-    ev.binding_share = (busy > 0.0).then(|| bound / busy);
+    ev.binding_share = (busy > 0.0).then_some(bound / busy);
     if wait_per_day < MIN_WAIT_MIN_PER_DAY || ev.binding_share.is_none_or(|b| b < MIN_BINDING) {
         return Verdict::Hold("limit does not bind");
     }
