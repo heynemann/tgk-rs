@@ -94,20 +94,26 @@ impl Run {
     /// kills by a cgroup's own memory limit (containers, `systemd-run` scopes), which say
     /// nothing about concurrency, so memory must have been nearly full too.
     fn oom(&self, total_mem: u64) -> bool {
-        self.oom_kills.is_some_and(|k| k > 0)
-            && self
-                .sys_mem_peak
-                .is_some_and(|m| as_f64(m) >= as_f64(total_mem) * OOM_SYS_MEM)
+        self.oom_kills.is_some_and(|k| k > 0) && self.mem_peaked_at(total_mem, OOM_SYS_MEM)
     }
 
-    fn pressured(&self) -> bool {
-        self.psi_mem_full.is_some_and(|p| p >= PSI_MEM_FULL_BAR)
+    /// Memory stalled because the machine was short of it. Like OOM kills, stalls also
+    /// count tests thrashing inside their own cgroup's limit with plenty of memory free.
+    fn pressured(&self, total_mem: u64) -> bool {
+        let stalled = self.psi_mem_full.is_some_and(|p| p >= PSI_MEM_FULL_BAR);
+        (stalled && self.mem_peaked_at(total_mem, MEM_BUDGET))
             || self.mem_level_max.is_some_and(|l| l >= MAC_WARNING)
+    }
+
+    /// System memory in use reached `share` of RAM during the run.
+    fn mem_peaked_at(&self, total_mem: u64, share: f64) -> bool {
+        self.sys_mem_peak
+            .is_some_and(|m| as_f64(m) >= as_f64(total_mem) * share)
     }
 
     /// Hard memory evidence against running this many at once.
     fn memory_incident(&self, total_mem: u64) -> bool {
-        self.crowded() && (self.oom(total_mem) || self.pressured())
+        self.crowded() && (self.oom(total_mem) || self.pressured(total_mem))
     }
 }
 
@@ -780,14 +786,17 @@ pub struct Pending<'a> {
 pub struct LivePressure {
     /// Linux PSI `memory full`, percent of the window.
     pub mem_full_pct: Option<f64>,
+    /// Most RAM in use, as a share of the total.
+    pub ram_used: f64,
     /// macOS memory-pressure level at the latest sample.
     pub mem_level: Option<u8>,
 }
 
 impl LivePressure {
+    /// See `Run::pressured`.
     fn stalled(self) -> bool {
-        self.mem_full_pct.is_some_and(|p| p >= PSI_MEM_FULL_BAR)
-            || self.mem_level.is_some_and(|l| l >= MAC_WARNING)
+        let stalled = self.mem_full_pct.is_some_and(|p| p >= PSI_MEM_FULL_BAR);
+        (stalled && self.ram_used >= MEM_BUDGET) || self.mem_level.is_some_and(|l| l >= MAC_WARNING)
     }
 }
 
@@ -1373,6 +1382,7 @@ mod tests {
         let mut runs = queued(2, 20);
         for r in runs.iter_mut().take(2) {
             r.psi_mem_full = Some(15.0);
+            r.sys_mem_peak = Some(42 * GIB);
         }
         let changes = [MaxChange {
             ts: NOW - 60_000,
@@ -1381,6 +1391,30 @@ mod tests {
         }];
         assert_eq!(
             proposed(&verdict(2, &runs, &changes)),
+            (Kind::Decrease, 2, 1, true)
+        );
+    }
+
+    #[test]
+    fn stalls_with_memory_to_spare_are_not_blamed_on_overlapping() {
+        // docker-integration on 2026-12-25: tests thrashing inside their own memory limit
+        // while the machine peaked at 36 of 47 GiB.
+        let mut runs = queued(2, 20);
+        for r in runs.iter_mut().take(2) {
+            r.psi_mem_full = Some(16.4);
+            r.sys_mem_peak = Some(36 * GIB);
+        }
+        let Verdict::Propose(p) = verdict(2, &runs, &[]) else {
+            panic!("the queue is still worth a word")
+        };
+        assert_ne!(p.kind, Kind::Decrease);
+        assert_eq!(p.evidence.incidents, 0);
+        // On macOS the kernel's own level speaks for the whole machine.
+        for r in runs.iter_mut().take(2) {
+            r.mem_level_max = Some(2);
+        }
+        assert_eq!(
+            proposed(&verdict(2, &runs, &[])),
             (Kind::Decrease, 2, 1, true)
         );
     }
@@ -1655,8 +1689,17 @@ mod tests {
         ];
         let stalled = LivePressure {
             mem_full_pct: Some(20.0),
+            ram_used: 0.9,
             mem_level: None,
         };
+        // Stalls with memory to spare never count.
+        let capped = LivePressure {
+            ram_used: 0.75,
+            ..stalled
+        };
+        for _ in 0..10 {
+            assert_eq!(advisor.live(capped, &groups, NOW), []);
+        }
         // One bad minute (docker-integration, 2026-12-23 23:04), then relief.
         assert_eq!(advisor.live(stalled, &groups, NOW), []);
         assert_eq!(advisor.live(stalled, &groups, NOW), []);

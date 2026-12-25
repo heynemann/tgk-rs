@@ -244,7 +244,10 @@ The 2 s sampler only feeds the safety path.
 
 **Decrease, safety path** (bypasses settle and locks; max once per 24 h per group;
 never below 1):
-- Linux: PSI `memory full` ≥ 10% during ≥ 2 runs that ran with others in the group.
+- Linux: PSI `memory full` ≥ 10% during ≥ 2 runs that ran with others in the group, while
+  system memory in use peaked at ≥ 85% of RAM. Stalls inside a cgroup's own memory limit
+  count towards PSI too: 0.5.0 blamed overlapping for tests thrashing in capped scopes
+  with 11 GiB free, one of which stalled most when it ran alone.
 - macOS: pressure level ≥ 2 (warning) during ≥ 2 such runs.
 - Any OOM kill during such a run while system memory in use peaked at ≥ 90% of RAM.
   Below that, a cgroup hit its own limit (a container, a `systemd-run` scope), which

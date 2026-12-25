@@ -16,7 +16,7 @@ use crate::{
         AuditEntry, ConfigItem, Dashboard, EntryStatus, GroupStatus, KickReason, LoadSample, Resp,
         Suggestion, SuggestionEvent,
     },
-    util::{count_f64, fmt_duration, now_ms, parse_duration, valid_group},
+    util::{count_f64, fmt_duration, now_ms, one_line, parse_duration, percent, valid_group},
 };
 
 pub type Tx = UnboundedSender<Resp>;
@@ -414,7 +414,10 @@ impl State {
         }
         let queued = format!(
             "{}: queued {} `{}` (pid {})",
-            e.group, e.id, e.command, e.cli_pid
+            e.group,
+            e.id,
+            one_line(&e.command),
+            e.cli_pid
         );
         self.insert_entry(conn, owner, e)?;
         self.log(&queued);
@@ -1088,12 +1091,15 @@ impl State {
         let Some(last) = self.sys.back() else {
             return LivePressure::default();
         };
-        let first = self
-            .sys
-            .iter()
-            .find(|s| now.saturating_sub(s.ts) <= advisor::LIVE_WINDOW_MS)
-            .unwrap_or(last);
+        let window = || {
+            self.sys
+                .iter()
+                .filter(|s| now.saturating_sub(s.ts) <= advisor::LIVE_WINDOW_MS)
+        };
+        let first = window().next().unwrap_or(last);
+        let used = window().map(|s| s.mem_used).max().unwrap_or(0);
         LivePressure {
+            ram_used: percent(used, self.total_mem) / 100.0,
             mem_full_pct: last
                 .pressure
                 .since(&first.pressure, last.ts.saturating_sub(first.ts))
